@@ -158,7 +158,7 @@ sequenceDiagram
     L->>P: The file, directly over Wi-Fi or the hotspot
 ```
 
-1. **Sign-in.** GitHub confirms who you are. The Worker checks your name against the allowed list and sets a signed cookie. It asks GitHub for no permissions and doesn't keep the token.
+1. **Sign-in.** GitHub confirms who you are. The Worker checks your account's numeric ID against the allowed list and sets a signed cookie. It asks GitHub for no permissions and doesn't keep the token.
 2. **Finding each other.** Each GitHub account has its own Durable Object, the hub. Devices keep a WebSocket open to it. It knows the device names and who is online, and passes on messages it can't read.
 3. **Pairing.** The pairing code is a random 128-bit key that only your devices hold. File names and connection details are encrypted with it before they reach the hub.
 4. **Transfer.** The receiving device asks for a file and says how much of it it already has. The sender reads the file in pieces and never gets more than 8 MB ahead, so a 1 GB file doesn't fill the memory. The receiver writes each piece to the browser's private storage, then hands the finished file to your downloads.
@@ -219,7 +219,7 @@ sequenceDiagram
 
 Find the ID of an account with `gh api users/NAME --jq .id`, or open `https://api.github.com/users/NAME` and look for `"id"`. Ferry uses IDs because a username can be changed and then taken by someone else.
 
-Limits and timings, such as the 24 hours and the 100 files, are in `public/constants.js`. How fast a device may send messages and notifications is in `src/constants.js`: a device that goes far over it is disconnected and connects again after a pause.
+Limits and timings, such as the 24 hours and the 100 files, are in `public/constants.js`. How fast a device may send messages and notifications is in `src/constants.js`: a device that goes far over it is disconnected and connects again after a pause. These counts are kept in memory, so they start again after a deploy or when your devices have been quiet for a while.
 
 ## Secrets
 
