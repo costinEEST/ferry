@@ -250,11 +250,11 @@ test('a share that an account has sent is never shown to another, also when stor
     const full = async () => {
       throw new DOMException('Full', 'QuotaExceededError');
     };
-    const { claim } = deviceDb;
+    const { transact } = deviceDb;
     const { put } = db;
-    deviceDb.claim = full;
+    deviceDb.transact = (names, mode, action) => (mode === 'readwrite' ? full() : transact(names, mode, action));
     globalThis.makeRoom = () => {
-      deviceDb.claim = claim;
+      deviceDb.transact = transact;
     };
     db.put = (store, ...rest) => (store === 'outbox' ? full() : put(store, ...rest));
   });
@@ -262,11 +262,23 @@ test('a share that an account has sent is never shown to another, also when stor
   await page.getByText('not enough free space to send').waitFor();
   assert.equal(await page.locator('#sent li').count(), 99);
 
-  // One is sent without a copy in the list, the other doesn't fit.
   await page.evaluate(() => globalThis.makeRoom());
+
+  // Another page discarded one of them a moment ago. This page still has it in its list, and must not send it.
+  await page.evaluate(async () => {
+    const store = await ferry();
+    const file = new File(['x'], 'discarded.txt');
+    await store.deviceDb.put('shared', { id: 'discarded', account: null, n: 9, at: Date.now(), file });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await waiting.filter({ hasText: 'discarded.txt' }).waitFor();
+  await page.evaluate(async () => (await ferry()).removeShare('discarded'));
+
+  // One is sent without a copy in the list, the other doesn't fit.
   await page.locator('#send-shares').click();
   await page.locator('#sent .name', { hasText: 'no-room-for-a-copy.txt' }).waitFor();
   await waiting.filter({ hasText: /: list-is-full.txt$/ }).waitFor();
+  assert.equal(await page.locator('#sent .name', { hasText: 'discarded.txt' }).count(), 0);
 
   await signOut(page);
   await enter(page, FRIEND);

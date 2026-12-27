@@ -165,7 +165,7 @@ test('files for a device that is removed wait for a new choice, and never go to 
   const removeTablet = async () => {
     await page.getByRole('button', { name: 'Devices', exact: true }).click();
     page.once('dialog', (d) => d.accept());
-    await page.getByRole('button', { name: 'Remove Tablet' }).click();
+    await page.getByRole('button', { name: 'Remove Tablet', exact: true }).click();
     await page.getByRole('button', { name: 'Close' }).click();
     await page.getByText('Tablet was removed. Choose where to send.').waitFor();
   };
@@ -175,13 +175,13 @@ test('files for a device that is removed wait for a new choice, and never go to 
   await chooseTablet();
   await page.evaluate(async () => {
     const { deviceDb } = await ferry();
-    const real = deviceDb.all;
+    const real = deviceDb.transact;
     const gate = new Promise((resolve) => {
       globalThis.release = resolve;
     });
-    deviceDb.all = async (...args) => {
+    deviceDb.transact = async (...args) => {
       await gate;
-      deviceDb.all = real;
+      deviceDb.transact = real;
       return real(...args);
     };
   });

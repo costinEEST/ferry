@@ -459,7 +459,7 @@ async function hold(files, to) {
   const batch = crypto.randomUUID();
   for (const [n, file] of files.entries()) {
     const share = { id: crypto.randomUUID(), batch, n, account: account.id, file, at: Date.now() };
-    await deviceDb.put('shared', share).catch(() => unstored.push(share));
+    await deviceDb.put('shared', share).catch(() => unstored.push({ ...share, unstored: true }));
   }
   await loadShares();
   render();

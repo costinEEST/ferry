@@ -95,3 +95,19 @@ test('a value is removed only while it is the expected one', async () => {
   await deviceDb.removeIf('kv', 'account', 2);
   assert.equal(await deviceDb.get('kv', 'account'), undefined);
 });
+
+test('a share that is removed while another page looks at it never seems free', async () => {
+  for (let round = 0; round < 20; round++) {
+    await deviceDb.put('shared', { id: 'x', account: null, at: Date.now() });
+    const x = (shares) => shares.filter((share) => share.id === 'x');
+    assert.equal((await claimShares(x(await waitingShares()), 1)).length, 1);
+    const [seen] = await Promise.all([waitingShares(), removeShare('x')]);
+    for (const share of x(seen)) assert.equal(share.account, 1);
+    const stale = [{ id: 'x', account: null }];
+    assert.deepEqual(await claimShares(stale, 2), [], 'a copy of what is gone cannot be claimed');
+    assert.equal(await deviceDb.get('kv', 'share-owner:x'), undefined);
+  }
+  const unstored = [{ id: 'memory', account: 1, unstored: true }];
+  assert.equal((await claimShares(unstored, 1)).length, 1);
+  assert.equal((await claimShares(unstored, 2)).length, 0);
+});

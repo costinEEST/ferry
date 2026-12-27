@@ -22,9 +22,12 @@ function database(name, stores) {
     });
     return opening;
   };
-  async function run(store, mode, action) {
-    const tx = (await open()).transaction(store, mode);
-    const request = action(tx.objectStore(store));
+  const run = (store, mode, action) => transact(store, mode, (tx) => action(tx.objectStore(store)));
+  /** One transaction: all of it happens or none, and nothing else gets in between. Gives the `result` of what
+      `action` returns, read when everything is done. */
+  async function transact(names, mode, action) {
+    const tx = (await open()).transaction(names, mode);
+    const request = action(tx);
     return new Promise((resolve, reject) => {
       tx.oncomplete = () => resolve(request.result);
       tx.onerror = tx.onabort = () => reject(tx.error || request.error);
@@ -32,6 +35,7 @@ function database(name, stores) {
   }
   return {
     name,
+    transact,
     get: (store, key) => run(store, 'readonly', (s) => s.get(key)),
     all: (store) => run(store, 'readonly', (s) => s.getAll()),
     put: (store, value, key) => run(store, 'readwrite', (s) => (key === undefined ? s.put(value) : s.put(value, key))),
@@ -45,21 +49,6 @@ function database(name, stores) {
         };
         return found;
       }),
-    /** Write `value` under every key that is still free. Returns the keys that hold it now. */
-    async claim(store, keys, value) {
-      const held = [];
-      await run(store, 'readwrite', (s) => {
-        for (const key of keys) {
-          const found = s.get(key);
-          found.onsuccess = () => {
-            if (found.result === undefined) s.put(value, key);
-            if (found.result === undefined || found.result === value) held.push(key);
-          };
-        }
-        return {};
-      });
-      return held;
-    },
   };
 }
 
@@ -70,30 +59,59 @@ export const deviceDb = database(DEVICE_DB, { kv: undefined, shared: byId });
    A file shared while signed out belongs to nobody, until an account says to send it. That is noted next to the
    file and not in its record: writing the record again would copy the file, which fails when storage is full. */
 const ownerKey = (id) => `share-owner:${id}`;
+/** Always both together. A file read apart from its owner could look free after its owner removed it. */
+const withShares = (mode, action) =>
+  deviceDb.transact(['shared', 'kv'], mode, (tx) => action(tx.objectStore('shared'), tx.objectStore('kv')));
 
-export async function waitingShares() {
-  const shares = await deviceDb.all('shared');
-  return Promise.all(
-    shares.map(async (share) => ({
-      ...share,
-      account: share.account ?? (await deviceDb.get('kv', ownerKey(share.id))) ?? null,
-    })),
-  );
-}
-/** Make an account the owner of these shares, for good. Returns those that are its own now. */
+export const waitingShares = () =>
+  withShares('readonly', (files, kv) => {
+    const result = [];
+    const all = files.getAll();
+    all.onsuccess = () => {
+      for (const file of all.result) {
+        const share = { ...file, account: file.account ?? null };
+        result.push(share);
+        if (share.account !== null) continue;
+        const owner = kv.get(ownerKey(share.id));
+        owner.onsuccess = () => {
+          share.account = owner.result ?? null;
+        };
+      }
+    };
+    return { result };
+  });
+
+/** Make an account the owner of these shares, for good. Returns those that are its own now, and still there.
+    What didn't fit in storage (`unstored`) exists only in the page of the account that added it. */
 export async function claimShares(shares, accountId) {
-  const free = shares.filter((share) => share.account == null);
-  const held = await deviceDb.claim(
-    'kv',
-    free.map((share) => ownerKey(share.id)),
-    accountId,
-  );
-  return shares.filter((share) => share.account === accountId || held.includes(ownerKey(share.id)));
+  const own = await withShares('readwrite', (files, kv) => {
+    const result = new Set();
+    for (const { id, account, unstored } of shares) {
+      if (unstored) {
+        if (account === accountId) result.add(id);
+        continue;
+      }
+      const file = files.get(id);
+      file.onsuccess = () => {
+        if (!file.result) return;
+        const owner = kv.get(ownerKey(id));
+        owner.onsuccess = () => {
+          const current = file.result.account ?? owner.result ?? null;
+          if (current === null) kv.put(accountId, ownerKey(id));
+          if (current === null || current === accountId) result.add(id);
+        };
+      };
+    }
+    return { result };
+  });
+  return shares.filter((share) => own.has(share.id));
 }
-export async function removeShare(id) {
-  await deviceDb.remove('shared', id);
-  await deviceDb.remove('kv', ownerKey(id));
-}
+
+export const removeShare = (id) =>
+  withShares('readwrite', (files, kv) => {
+    files.delete(id);
+    return kv.delete(ownerKey(id));
+  });
 
 const accounts = new Map();
 /** The private storage of one GitHub account, by its numeric ID (names can be changed and reused). */
