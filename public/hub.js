@@ -1,5 +1,5 @@
 // The connection to our server: who is online, and sealed messages between devices.
-import { CLOSE, PING_EVERY, PONG_TIMEOUT, RETRY_MAX, RETRY_MIN, WAKE_TIMEOUT } from './constants.js';
+import { CLOSE, PING_EVERY, PONG_TIMEOUT, PROTOCOL, RETRY_MAX, RETRY_MIN, WAKE_TIMEOUT } from './constants.js';
 import { seal, unseal } from './crypto.js';
 
 const FINAL = new Set(Object.values(CLOSE));
@@ -98,7 +98,8 @@ export class HubLink extends EventTarget {
       const keys = await this.onState(m.keyId);
       if (this.#ended) return;
       this.#keys = keys;
-      if (this.#keys) this.send({ type: 'hello', id: this.id, keyId: this.#keys.id, ...this.describe() });
+      if (this.#keys)
+        this.send({ type: 'hello', id: this.id, keyId: this.#keys.id, protocol: PROTOCOL, ...this.describe() });
     } else if (m.type === 'devices') {
       const first = !this.online;
       this.online = true;

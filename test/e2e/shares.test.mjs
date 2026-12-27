@@ -1,6 +1,7 @@
 // Files from the share menu must never get lost, and files on offer must go after a day.
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
+import { keysFrom, seal, unseal } from '../../public/crypto.js';
 import { PHONE, pairingCode, ready, share, signIn, signOut, startBrowsers } from '../helpers/browser.mjs';
 import { connect, FRIEND, OWNER, startServer } from '../helpers/server.mjs';
 
@@ -29,7 +30,7 @@ before(async () => {
   await ready(phone.page);
 });
 after(async () => {
-  await browsers?.stop(passed < 9);
+  await browsers?.stop(passed < 10);
   await server?.stop();
 });
 
@@ -228,6 +229,56 @@ test('a full list of long names in another script arrives whole, without losing 
   await phone.page.locator('#arrivals .name', { hasText: names[0] }).waitFor({ state: 'detached' });
   assert.equal(await offered.count(), 99);
   await emptyList(laptop.page);
+  passed++;
+});
+
+test('a page from before an update gets no list in parts, and the user is told to reload it', async () => {
+  const { page } = laptop;
+  await emptyList(page);
+  const [code, laptopId] = await page.evaluate(async () => {
+    const { db } = await ferry();
+    return [(await db.get('kv', 'keys')).code, await db.get('kv', 'deviceId')];
+  });
+  const keys = await keysFrom(code);
+  const id = 'old-tablet-1';
+  /** Joins as this version of the page, asks for the list, and gives back the messages that hold it. */
+  const listFor = async (version) => {
+    const tablet = await connect(base, OWNER);
+    tablet.send({ type: 'hello', id, name: 'Old tablet', kind: 'mobile', keyId: keys.id, ...version });
+    await tablet.next((m) => m.devices?.some((d) => d.id === id && d.online));
+    const lists = [];
+    tablet.ws.on('message', async (raw) => {
+      const m = raw.toString() !== 'pong' && JSON.parse(raw);
+      if (m?.type !== 'signal') return;
+      const data = await unseal(keys.seal, m.from, id, m.sealed);
+      if (data.t === 'items') lists.push(data);
+    });
+    const ask = { t: 'items', items: [], ask: true };
+    tablet.send({ type: 'signal', to: laptopId, sealed: await seal(keys.seal, id, laptopId, ask) });
+    await page.waitForTimeout(1000);
+    return { lists, tablet };
+  };
+  const notice = page.getByText('older version of Ferry that is open on Old tablet');
+
+  await page.setInputFiles('#picker', files(1, 'short'));
+  assert.deepEqual(
+    (await listFor({})).lists.map((l) => l.items.length),
+    [1],
+    'a list that fits in one message is still sent',
+  );
+  await page.setInputFiles('#picker', files(99, '船'.repeat(180)));
+  const old = await listFor({});
+  assert.deepEqual(old.lists, []);
+  await notice.waitFor();
+  const { lists, tablet } = await listFor({ protocol: 2 });
+  assert.ok(lists.length > 1);
+  assert.equal(lists.flatMap((l) => l.items).length, 100);
+  await notice.waitFor({ state: 'hidden' });
+  const { tablet: newest } = await listFor({ protocol: 99 });
+  await page.getByText('Reload this page to get the new version').waitFor();
+  tablet.ws.close();
+  newest.ws.close();
+  await emptyList(page);
   passed++;
 });
 

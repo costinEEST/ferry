@@ -28,6 +28,8 @@ export const CLOSE = {
 /* Connection to the hub */
 /** The server closes the connection on a longer message. */
 export const MAX_MESSAGE = 64 * 1024;
+/** What a page understands. 1: a list of files is one message. 2: it can come in parts. */
+export const PROTOCOL = 2;
 /** A longer list of files is sent in parts. Encryption and base64 add about a third. */
 export const MAX_OFFER_BYTES = 40 * 1024;
 export const PING_EVERY = 20 * SECOND;

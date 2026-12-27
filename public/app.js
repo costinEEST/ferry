@@ -1,4 +1,12 @@
-import { ACCOUNT_CHANNEL, CLOSE, MAX_FILE_NAME, MAX_ITEMS, MAX_NOTIFIED_NAME, SWEEP_EVERY } from './constants.js';
+import {
+  ACCOUNT_CHANNEL,
+  CLOSE,
+  MAX_FILE_NAME,
+  MAX_ITEMS,
+  MAX_NOTIFIED_NAME,
+  PROTOCOL,
+  SWEEP_EVERY,
+} from './constants.js';
 import { cleanCode, keysFrom, newCode } from './crypto.js';
 import { HubLink } from './hub.js';
 import {
@@ -564,9 +572,12 @@ $('drop-shares').onclick = async () => {
   await loadShares();
 };
 
+/** A page that was opened before an update, and doesn't understand a list in parts. */
+const isOutdated = (peer) => (hub.device(peer)?.protocol ?? 1) < PROTOCOL;
 function sendItems(peer, ask = false) {
   const items = offersFor(outbox, peer, { isMoving: (item) => isGiving(item, peer) });
   const lists = splitOffers(items);
+  if (lists.length > 1 && isOutdated(peer)) return; // it would take each part for the whole list
   const list = crypto.randomUUID();
   for (const [part, some] of lists.entries())
     hub.signal(peer, { t: 'items', items: some, ask, list, part, parts: lists.length });
@@ -900,6 +911,13 @@ function render() {
   $('keep-open').textContent = pending.some((i) => i.unsaved)
     ? 'Keep this page open until your other device has the file. There was no room to keep a copy.'
     : 'Keep Ferry open here until your other device has the file.';
+
+  const behind = online.filter((d) => isOutdated(d.id) && splitOffers(offersFor(outbox, d.id)).length > 1);
+  const newer = online.some((d) => d.protocol > PROTOCOL);
+  $('outdated').hidden = !behind.length && !newer;
+  $('outdated').textContent = newer
+    ? 'Ferry was updated on another device. Reload this page to get the new version.'
+    : `This list is too long for the older version of Ferry that is open on ${listNames(behind.map((d) => d.name))}. Reload Ferry there to get these files.`;
 
   /* arrivals */
   const entries = [...inbox.values()].sort((a, b) => b.at - a.at);

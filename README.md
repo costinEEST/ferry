@@ -187,6 +187,7 @@ sequenceDiagram
 | "Couldn't reach the other device" | Check that both devices are on the same Wi-Fi or hotspot and not on guest Wi-Fi. Then open **Devices can't connect?** and choose **Allow local connections** on both. See below for why it asks for the microphone. |
 | Chrome or macOS asks to find devices on your local network | Allow it. On a Mac you can change it in **System Settings > Privacy & Security > Local Network**. |
 | Ferry isn't in the share menu | Install it from Chrome's menu, open it once, and wait a minute. |
+| "This list is too long for the older version of Ferry" | The other device still has a page open from before an update. Reload Ferry there. |
 | No notifications | Open **Devices** and check that they are on. Then check the browser's and Android's settings for Ferry. |
 | "That GitHub account is not on the list" | Add it to `ALLOWED_GITHUB_LOGINS` and deploy again. |
 | "This site has no GitHub keys yet" | Fill in `.prod.vars` and run `npm run secrets`. If you deleted that file, see [Secrets](#secrets). |

@@ -115,7 +115,8 @@ export class Hub extends DurableObject {
       m.kind === 'mobile' ? 'mobile' : 'desktop',
       Date.now(),
     );
-    ws.serializeAttachment({ ...me, id: m.id });
+    // Pages from before this was sent are version 1.
+    ws.serializeAttachment({ ...me, id: m.id, protocol: Number.isInteger(m.protocol) ? m.protocol : 1 });
     this.roster();
   }
 
@@ -157,7 +158,10 @@ export class Hub extends DurableObject {
     const devices = this.sql
       .exec('SELECT id, name, kind, push IS NOT NULL AS push FROM devices ORDER BY name')
       .toArray()
-      .map((d) => ({ ...d, push: !!d.push, online: this.sockets(d.id).length > 0 }));
+      .map((d) => {
+        const [live] = this.sockets(d.id);
+        return { ...d, push: !!d.push, online: !!live, protocol: live?.deserializeAttachment().protocol ?? 1 };
+      });
     for (const ws of this.ctx.getWebSockets())
       if (ws.deserializeAttachment()?.id) send(ws, { type: 'devices', devices });
   }
