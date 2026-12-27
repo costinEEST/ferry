@@ -487,11 +487,14 @@ function sendFiles(files, to) {
   );
 }
 /** What the user picked, dropped or pasted, as { file, kind, label }. It goes `to` what the page showed when the user
-    began, or nowhere. Returns what the list had no room for. */
-async function sendThings(things, to) {
+    began, or nowhere. Returns what was not taken because the list is full. If the device is gone the things wait, or
+    with `giveBack` they are returned as well. */
+async function sendThings(things, to, { giveBack = false } = {}) {
   if (!things.length) return [];
   await sweep();
-  if (ended || !canReach(to)) {
+  if (ended) return []; // signed out meanwhile, so this page stores and sends nothing any more
+  if (!canReach(to)) {
+    if (giveBack) return things;
     await hold(things, to);
     askWhere(to, things);
     return [];
@@ -513,8 +516,9 @@ async function hold(things, to) {
   const where = !to ? 'ask' : to.id ? to : 'all';
   const batch = crypto.randomUUID();
   for (const [n, thing] of things.entries()) {
+    if (ended) return;
     const share = { id: crypto.randomUUID(), batch, n, account: account.id, to: where, ...thing, at: Date.now() };
-    await deviceDb.put('shared', share).catch(() => unstored.push({ ...share, unstored: true }));
+    await deviceDb.put('shared', share).catch(() => ended || unstored.push({ ...share, unstored: true }));
   }
   await loadShares();
   render();
@@ -1509,6 +1513,7 @@ addEventListener('paste', (event) => {
 
 /* ---------- typing a text ---------- */
 let textTo = null; // where the text goes: what the page showed when the window was opened, whatever happens behind it
+let textWindow = 0; // counts how often the window was opened, so that a text on its way knows if it's still the same
 let sendingText = false;
 /** The button names where the text really goes. When that device is gone, the user has to choose again. */
 function showTextTarget() {
@@ -1524,6 +1529,8 @@ function showTextTarget() {
 $('open-text').onclick = () => {
   $('text-error').textContent = '';
   textTo = target;
+  textWindow++;
+  if (sendingText) $('text').value = ''; // the last one is on its way, so this is a new text
   showTextTarget();
   $('text-dialog').showModal();
 };
@@ -1544,23 +1551,34 @@ $('text-form').onsubmit = async (event) => {
     $('text-error').textContent = 'There is nothing to send yet. Type or paste something first.';
     return $('text').focus();
   }
-  const typed = $('text').value;
+  // Fixed before the first wait. Meanwhile the window can be closed, and opened again for another device.
+  const [to, typed, opened] = [textTo, $('text').value, textWindow];
+  const isSameWindow = () => opened === textWindow;
+  const clear = () => {
+    if (isSameWindow() && $('text').value === typed) $('text').value = '';
+  };
+  /** It stays in its window. If that was closed meanwhile it waits on the page, where the user can see it. */
+  const keepText = async (problem) => {
+    if (ended) return;
+    if (isSameWindow() && $('text-dialog').open) {
+      if (canReach(to)) $('text-error').textContent = `${problem} Your text stays here.`;
+      return; // when the device is gone, the window itself says so
+    }
+    await hold([text], to);
+    clear();
+    toast(`${canReach(to) ? problem : `${to.name} was removed.`} Your text waits under “Not sent yet”.`);
+  };
   sendingText = true;
   showTextTarget();
   try {
-    await sweep();
-    if (!ended && !canReach(textTo)) return; // removed just now, which the window already says
-    const refused = await sendThings([text], textTo);
-    if (refused.length) {
-      $('text-error').textContent = 'The list is full. Remove something from it first. Your text stays here.';
-      return;
-    }
-    // Only now is it on the list or among what waits.
-    if ($('text').value === typed) $('text').value = '';
-    $('text-dialog').close();
+    const refused = await sendThings([text], to, { giveBack: true });
+    if (refused.length) return await keepText('The list is full. Remove something from it first.');
+    // Only now is it on the list. A window that was opened after this one is not ours to clear or close.
+    clear();
+    if (isSameWindow()) $('text-dialog').close();
   } catch (error) {
     console.warn('Text', error);
-    $('text-error').textContent = 'That could not be sent. Your text is still here, so you can try again.';
+    await keepText('That could not be sent. Try again.');
   } finally {
     sendingText = false;
     showTextTarget();

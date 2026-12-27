@@ -131,7 +131,7 @@ Installing is what puts Ferry in Android's share menu. It can take a minute to a
 
 **From the laptop:** drop files on the page, paste them, or click to choose them. Pick **All devices** or one device under **To**. The other device gets a notification. Open Ferry there and tap **Download**.
 
-**Text and links.** Click **Send text or a link** and type, or press Ctrl+V (Cmd+V on a Mac) anywhere on the page. If you copied a file, the file is sent and not its name. If the list is full, a typed text stays in the window, and a pasted one waits under **Not sent yet**. The text shows up on your other devices by itself while they have Ferry open:
+**Text and links.** Click **Send text or a link** and type, or press Ctrl+V (Cmd+V on a Mac) anywhere on the page. If you copied a file, the file is sent and not its name. If the list is full, a typed text stays in the window. A pasted one waits under **Not sent yet**, and so does a typed one if you closed the window meanwhile. The text shows up on your other devices by itself while they have Ferry open:
 
 - **Copy** puts the whole text on the clipboard, with its line breaks and spaces.
 - **Open** opens the link, when there is one. With several links, press the one you want in the text. Only `http` and `https` addresses become links.

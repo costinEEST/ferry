@@ -33,7 +33,7 @@ before(async () => {
   await laptop.page.locator('#status', { hasText: 'connected' }).waitFor();
 });
 after(async () => {
-  await browsers?.stop(passed < 19);
+  await browsers?.stop(passed < 22);
   await server?.stop();
 });
 
@@ -544,6 +544,165 @@ test('a text goes where its button says, whatever happens behind the window', as
   await button.click();
   await textWith(laptop.page, 'do not lose me').waitFor();
   await tidy();
+  passed++;
+});
+
+/** Make this browser's storage wait, as it can on a busy device, until `globalThis.goOn()`. */
+const holdStorage = (page) =>
+  page.evaluate(async () => {
+    const { deviceDb } = await ferry();
+    const { transact } = deviceDb;
+    const gate = new Promise((resolve, reject) => {
+      globalThis.goOn = (problem) => {
+        deviceDb.transact = transact;
+        if (problem) reject(problem);
+        else resolve();
+      };
+    });
+    globalThis.isHeld = false;
+    deviceDb.transact = async (...args) => {
+      globalThis.isHeld = true;
+      await gate;
+      return transact(...args);
+    };
+  });
+
+test('a text on its way keeps its destination, also when the window is opened again for another', async () => {
+  const { page } = phone;
+  const other = await tablet();
+  const button = page.locator('#send-text');
+  const open = () => page.getByRole('button', { name: 'Send text or a link' }).click();
+  const choose = (name) => page.locator('.target', { hasText: name }).click();
+  await choose('Tablet');
+  await open();
+  await page.locator('#text').fill('for the tablet only');
+  await holdStorage(page);
+  await button.click();
+  await page.waitForFunction(() => globalThis.isHeld);
+  await page.locator('#close-text').click();
+  await choose('All devices');
+  await open();
+  assert.equal(await page.locator('#text').inputValue(), '', 'what is on its way is not offered for sending again');
+  await page.locator('#text').fill('another text');
+  assert.equal(await button.textContent(), 'Send to all devices');
+  assert.ok(await button.isDisabled(), 'one at a time');
+  await page.evaluate(() => globalThis.goOn());
+  assert.deepEqual(await destinations(page, 1), [[TABLET.id]]);
+  await page.locator('#send-text:enabled').waitFor();
+  assert.ok(await page.locator('#text-dialog').isVisible(), 'the new window stays open');
+  assert.equal(await page.locator('#text').inputValue(), 'another text');
+  assert.equal(await textWith(laptop.page, 'for the tablet only').count(), 0);
+  await button.click();
+  await textWith(laptop.page, 'another text').waitFor();
+  assert.equal(await page.locator('#text').inputValue(), '');
+  await tidy();
+
+  // Closed and not opened again: it is sent, so it doesn't stay behind as a draft.
+  await open();
+  await page.locator('#text').fill('sent while closed');
+  await holdStorage(page);
+  await button.click();
+  await page.waitForFunction(() => globalThis.isHeld);
+  await page.locator('#close-text').click();
+  await page.evaluate(() => globalThis.goOn());
+  await textWith(laptop.page, 'sent while closed').waitFor();
+  assert.equal(await page.locator('#text').inputValue(), '');
+  await tidy();
+  other.send({ type: 'forget', id: TABLET.id });
+  other.ws.close();
+  passed++;
+});
+
+test('a text that cannot be sent after its window was closed waits with its own destination', async () => {
+  const { page } = phone;
+  const other = await tablet();
+  const open = () => page.getByRole('button', { name: 'Send text or a link' }).click();
+  const waits = (words) => page.locator('#shares-text', { hasText: words }).waitFor();
+  const stored = () =>
+    page.evaluate(async () => (await (await ferry()).deviceDb.all('shared')).map((s) => [s.label, s.to.id ?? s.to]));
+  const sendAndClose = async (words) => {
+    await page.locator('.target', { hasText: 'Tablet' }).click();
+    await open();
+    await page.locator('#text').fill(words);
+    await holdStorage(page);
+    await page.locator('#send-text').click();
+    await page.waitForFunction(() => globalThis.isHeld);
+    await page.locator('#close-text').click();
+  };
+  await fill(page, 100);
+  await sendAndClose('no room for this');
+  await page.evaluate(() => globalThis.goOn());
+  await waits('no room for this');
+  await page.getByText('Your text waits under').waitFor();
+  assert.deepEqual(await stored(), [['no room for this', TABLET.id]]);
+  assert.equal(await page.locator('#text').inputValue(), '');
+  await page.getByRole('button', { name: 'Discard' }).click();
+  await page.locator('#shares').waitFor({ state: 'hidden' });
+
+  // The same, but opened again: the new draft is left alone.
+  await sendAndClose('still no room');
+  await page.locator('.target', { hasText: 'All devices' }).click();
+  await open();
+  await page.locator('#text').fill('a new draft');
+  await page.evaluate(() => globalThis.goOn());
+  await waits('still no room');
+  assert.deepEqual(await stored(), [['still no room', TABLET.id]]);
+  assert.equal(await page.locator('#text').inputValue(), 'a new draft');
+  assert.equal(await page.locator('#text-error').textContent(), '');
+  await page.locator('#text').fill('');
+  await page.locator('#close-text').click();
+  await page.getByRole('button', { name: 'Discard' }).click();
+  await page.locator('#shares').waitFor({ state: 'hidden' });
+  await empty(page);
+
+  // Storage fails once.
+  await sendAndClose('storage failed');
+  await page.evaluate(() => globalThis.goOn(new Error('Storage failed')));
+  await waits('storage failed');
+  assert.deepEqual(await stored(), [['storage failed', TABLET.id]]);
+  assert.equal(await page.locator('#sent li').count(), 0);
+  await page.getByRole('button', { name: 'Discard' }).click();
+  await page.locator('#shares').waitFor({ state: 'hidden' });
+  other.send({ type: 'forget', id: TABLET.id });
+  other.ws.close();
+  await page.reload();
+  await ready(page);
+  passed++;
+});
+
+test('what was on its way at sign-out is neither sent nor kept', async () => {
+  const { page } = phone;
+  for (const send of [
+    () => paste(page, { text: 'pasted too late' }),
+    () => paste(page, { file: 'file-too-late.txt' }),
+    async () => {
+      await page.getByRole('button', { name: 'Send text or a link' }).click();
+      await page.locator('#text').fill('typed too late');
+      await page.locator('#send-text').click();
+    },
+  ]) {
+    await holdStorage(page);
+    await send();
+    await page.waitForFunction(() => globalThis.isHeld);
+    // Another page of this browser says that someone else is signed in now.
+    await page.evaluate(async () => {
+      const { ACCOUNT_CHANNEL } = await import('/constants.js');
+      new BroadcastChannel(ACCOUNT_CHANNEL).postMessage(77);
+    });
+    await page.locator('#view-app').waitFor({ state: 'hidden' });
+    await page.evaluate(() => globalThis.goOn());
+    await page.waitForTimeout(300);
+    const kept = await page.evaluate(async () => {
+      const { db, deviceDb } = await ferry();
+      return [(await deviceDb.all('shared')).length, (await db.all('outbox')).length];
+    });
+    assert.deepEqual(kept, [0, 0]);
+    assert.equal(await page.locator('#text').inputValue(), '');
+    await page.reload();
+    await ready(page);
+  }
+  assert.equal(await textWith(laptop.page, 'too late').count(), 0);
+  assert.equal(await laptop.page.locator('#arrivals .name', { hasText: 'file-too-late.txt' }).count(), 0);
   passed++;
 });
 
