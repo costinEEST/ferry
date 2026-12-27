@@ -57,7 +57,7 @@ export async function startServer() {
 }
 
 export const cookieFor = async (user, seconds = 600, secret = SECRET) =>
-  `__Host-ferry=${await signSession(secret, user, seconds)}`;
+  `__Host-ferry-session-test${user.id}=${await signSession(secret, user, seconds)}`;
 
 /** A bare device: a WebSocket that keeps every message, so a test can wait for one. */
 export async function connect(base, user, { account = user.id, cookie } = {}) {

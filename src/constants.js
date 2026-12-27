@@ -1,5 +1,8 @@
 // Values only the server needs. What it shares with the page is in public/constants.js.
-export const SESSION_COOKIE = '__Host-ferry';
+/** Each sign-in gets a cookie with a name of its own, so a late answer to a sign-out can't remove a newer one. */
+export const SESSION_PREFIX = '__Host-ferry-session-';
+/** Up to version 1.1. No longer accepted, only cleared. */
+export const OLD_SESSION_COOKIE = '__Host-ferry';
 export const STATE_COOKIE = '__Host-ferry-state';
 export const SESSION_SECONDS = 90 * 24 * 3600;
 export const STATE_SECONDS = 600;

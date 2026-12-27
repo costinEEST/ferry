@@ -33,7 +33,7 @@ test('signed-out, forged, expired and cross-site requests are refused', async ()
   assert.equal((await get('/api/ws', { Origin: base })).status, 401);
   assert.equal((await get('/api/me', { Origin: 'https://evil.example', Cookie: await cookieFor(OWNER) })).status, 403);
   const body = Buffer.from(JSON.stringify({ ...OWNER, exp: 9e9 })).toString('base64url');
-  const forged = `__Host-ferry=${body}.${randomBytes(32).toString('base64url')}`;
+  const forged = `__Host-ferry-session-x=${body}.${randomBytes(32).toString('base64url')}`;
   assert.equal((await get('/api/me', { Cookie: forged })).status, 401);
   assert.equal((await get('/api/me', { Cookie: await cookieFor(OWNER, -1) })).status, 401);
   assert.equal((await get('/api/me', { Cookie: await cookieFor({ id: 5, login: 'stranger' }) })).status, 401);
@@ -53,7 +53,57 @@ test('sign-in needs the state it started with', async () => {
   assert.equal(wrong.headers.get('Location'), '/?error=login');
   const right = await get(`/auth/callback?code=x&state=${state}`, { Cookie });
   assert.equal(right.headers.get('Location'), '/');
-  assert.match(right.headers.getSetCookie()[0], /^__Host-ferry=.+HttpOnly; Secure/);
+  assert.match(right.headers.getSetCookie()[0], /^__Host-ferry-session-.+HttpOnly; Secure/);
+});
+
+test('a late answer to a sign-out leaves a newer sign-in alone', async () => {
+  /** A browser that keeps cookies, and takes in an answer only when the test says so. */
+  const jar = new Map();
+  const Cookie = () => [...jar].map(([name, value]) => `${name}=${value}`).join('; ');
+  const take = (response) => {
+    for (const line of response.headers.getSetCookie()) {
+      const [, name, value] = line.match(/^([^=]+)=([^;]*)/);
+      if (line.includes('Max-Age=0')) jar.delete(name);
+      else jar.set(name, value);
+    }
+  };
+  const signIn = async (user) => {
+    const start = await get('/auth/login', { Cookie: Cookie() });
+    take(start);
+    server.outside.github = user;
+    const state = new URL(start.headers.get('Location')).searchParams.get('state');
+    return get(`/auth/callback?code=x&state=${state}`, { Cookie: Cookie() });
+  };
+  const signOut = (user) =>
+    fetch(`${base}/auth/logout?account=${user.id}`, { method: 'POST', headers: { Origin: base, Cookie: Cookie() } });
+  const who = async () => {
+    const response = await get('/api/me', { Cookie: Cookie() });
+    return response.ok ? (await response.json()).id : null;
+  };
+  try {
+    for (const next of [FRIEND, OWNER]) {
+      take(await signIn(OWNER));
+      assert.equal(await who(), OWNER.id);
+      const late = await signOut(OWNER);
+      take(await signIn(next));
+      take(late);
+      assert.equal(await who(), next.id);
+      take(await signOut(next));
+      assert.equal(await who(), null, 'and no older sign-in comes back');
+    }
+    // Two sign-ins cross: the last one counts, and signing out ends both.
+    take(await signIn(OWNER));
+    const early = await cookieFor(FRIEND);
+    jar.set(...early.split('='));
+    assert.equal(await who(), FRIEND.id);
+    assert.equal((await signOut(OWNER)).status, 409);
+    take(await signOut(FRIEND));
+    assert.equal(await who(), null);
+    jar.set('__Host-ferry', (await cookieFor(OWNER)).split('=')[1]);
+    assert.equal(await who(), null, 'the cookie of version 1.1 is not accepted');
+  } finally {
+    server.outside.github = OWNER;
+  }
 });
 
 test('a page can sign out only its own account', async () => {
@@ -65,12 +115,18 @@ test('a page can sign out only its own account', async () => {
   assert.deepEqual(await signOut(`?account=${OWNER.id}`, OWNER), [204, true]);
   assert.deepEqual(await signOut(`?account=${OWNER.id}`, FRIEND), [409, false]);
   assert.deepEqual(await signOut('', OWNER), [409, false]);
-  assert.deepEqual(await signOut(`?account=${OWNER.id}`), [204, true], 'a session that has ended is cleared');
+  assert.deepEqual(await signOut(`?account=${OWNER.id}`), [204, false]);
 });
 
 test('signing out clears the cookie, and unknown addresses are not found', async () => {
-  const out = await fetch(`${base}/auth/logout`, { method: 'POST', headers: { Origin: base } });
-  assert.match(out.headers.get('Set-Cookie'), /^__Host-ferry=;.*Max-Age=0/);
+  const Cookie = `__Host-ferry=old; ${await cookieFor(OWNER, -1)}; other=1`;
+  const out = await fetch(`${base}/auth/logout`, { method: 'POST', headers: { Origin: base, Cookie } });
+  const cleared = out.headers.getSetCookie();
+  assert.deepEqual(
+    cleared.map((c) => c.split('=')[0]),
+    ['__Host-ferry', '__Host-ferry-session-test42'],
+  );
+  for (const c of cleared) assert.match(c, /=;.*Max-Age=0/);
   assert.equal((await get('/api/none')).status, 404);
   const share = await fetch(`${base}/share`, { method: 'POST', redirect: 'manual' });
   assert.equal(new URL(share.headers.get('Location')).search, '?share=failed');

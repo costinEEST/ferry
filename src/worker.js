@@ -1,7 +1,7 @@
 import { CLOSE } from '../public/constants.js';
-import { SESSION_COOKIE, SESSION_SECONDS, STATE_COOKIE, STATE_SECONDS } from './constants.js';
+import { SESSION_PREFIX, SESSION_SECONDS, STATE_COOKIE, STATE_SECONDS } from './constants.js';
 import { Hub } from './hub.js';
-import { cookie, randomToken, readCookies, signSession, verifySession } from './session.js';
+import { clearSessions, cookie, currentSession, randomToken, readCookies, signSession } from './session.js';
 
 export { Hub };
 
@@ -25,7 +25,7 @@ export default {
         // A page asks to sign out its own account. By now, someone else may have signed in.
         const user = await currentUser(request, env);
         if (user && url.searchParams.get('account') !== String(user.id)) return json({ error: 'other-account' }, 409);
-        return new Response(null, { status: 204, headers: { 'Set-Cookie': cookie(SESSION_COOKIE, '', 0) } });
+        return new Response(null, { status: 204, headers: clearSessions(readCookies(request)) });
       }
       case 'GET /api/me': {
         const user = await currentUser(request, env);
@@ -74,7 +74,8 @@ async function callback(request, url, env) {
       status: 302,
       headers: { Location: `/?error=${why}`, 'Set-Cookie': cookie(STATE_COOKIE, '', 0) },
     });
-  const state = readCookies(request)[STATE_COOKIE];
+  const cookies = readCookies(request);
+  const state = cookies[STATE_COOKIE];
   const code = url.searchParams.get('code');
   if (!code || !state || state !== url.searchParams.get('state')) return fail('login');
 
@@ -100,15 +101,15 @@ async function callback(request, url, env) {
   if (!isAllowed(user.login, env)) return fail('not-allowed');
 
   const session = await signSession(env.SESSION_SECRET, { id: user.id, login: user.login }, SESSION_SECONDS);
-  const headers = new Headers({ Location: '/' });
-  headers.append('Set-Cookie', cookie(SESSION_COOKIE, session, SESSION_SECONDS));
+  const headers = new Headers([['Location', '/'], ...clearSessions(cookies)]);
+  headers.append('Set-Cookie', cookie(SESSION_PREFIX + randomToken(), session, SESSION_SECONDS));
   headers.append('Set-Cookie', cookie(STATE_COOKIE, '', 0));
   return new Response(null, { status: 302, headers });
 }
 
 async function currentUser(request, env) {
   if (!env.SESSION_SECRET) return null;
-  const user = await verifySession(env.SESSION_SECRET, readCookies(request)[SESSION_COOKIE]);
+  const user = await currentSession(env.SESSION_SECRET, readCookies(request));
   return user && isAllowed(user.login, env) ? user : null;
 }
 
