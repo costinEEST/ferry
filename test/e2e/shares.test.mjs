@@ -29,7 +29,7 @@ before(async () => {
   await ready(phone.page);
 });
 after(async () => {
-  await browsers?.stop(passed < 8);
+  await browsers?.stop(passed < 9);
   await server?.stop();
 });
 
@@ -124,6 +124,29 @@ test('a share that does not fit in a full list is kept, not lost', async () => {
   await arrived('waits-1.txt');
   await arrived('waits-2.txt');
   assert.equal(await staged(), 0);
+  passed++;
+});
+
+test('a waiting share that passes a day is not sent with a fresh one', async () => {
+  const { page } = phone;
+  await emptyList(page);
+  await signOut(page);
+  await share(page, [['too-late.txt', 'x']]);
+  await signIn(page);
+  await waiting(page).filter({ hasText: 'too-late.txt' }).waitFor();
+  // A day passes between two clean-ups, and the user presses Send first.
+  await page.evaluate(() => {
+    globalThis.realNow = Date.now;
+    Date.now = () => globalThis.realNow() + 25 * 3600_000;
+    document.getElementById('send-shares').click();
+  });
+  await page.getByText('1 file waited for more than a day').waitFor();
+  await page.locator('#shares').waitFor({ state: 'hidden' });
+  assert.equal(await page.locator('#sent li').count(), 0);
+  assert.equal(await staged(), 0);
+  await page.evaluate(() => {
+    Date.now = globalThis.realNow;
+  });
   passed++;
 });
 

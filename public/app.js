@@ -425,6 +425,14 @@ async function sendShares(list, to) {
     render();
     return askWhere(to, list.length);
   }
+  // Some may have passed a day while they waited. Sending them now would give them another one.
+  const ready = list.filter((share) => isFresh(share));
+  const expired = list.filter((share) => !ready.includes(share));
+  if (ready.length) await moveToOutbox(ready, to);
+  for (const share of expired) await dropShare(share.id);
+  if (expired.length) toast(`${countFiles(expired.length)} waited for more than a day and will not be sent.`);
+}
+async function moveToOutbox(list, to) {
   const items = await offer(
     list.map((s) => s.file),
     to,
