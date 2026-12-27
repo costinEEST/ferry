@@ -36,11 +36,55 @@ function database(name, stores) {
     all: (store) => run(store, 'readonly', (s) => s.getAll()),
     put: (store, value, key) => run(store, 'readwrite', (s) => (key === undefined ? s.put(value) : s.put(value, key))),
     remove: (store, key) => run(store, 'readwrite', (s) => s.delete(key)),
+    /** Write `value` under every key that is still free. Returns the keys that hold it now. */
+    async claim(store, keys, value) {
+      const held = [];
+      await run(store, 'readwrite', (s) => {
+        for (const key of keys) {
+          const found = s.get(key);
+          found.onsuccess = () => {
+            if (found.result === undefined) s.put(value, key);
+            if (found.result === undefined || found.result === value) held.push(key);
+          };
+        }
+        return {};
+      });
+      return held;
+    },
   };
 }
 
 const byId = { keyPath: 'id' };
 export const deviceDb = database(DEVICE_DB, { kv: undefined, shared: byId });
+
+/* ---------- files from the share menu ----------
+   A file shared while signed out belongs to nobody, until an account says to send it. That is noted next to the
+   file and not in its record: writing the record again would copy the file, which fails when storage is full. */
+const ownerKey = (id) => `share-owner:${id}`;
+
+export async function waitingShares() {
+  const shares = await deviceDb.all('shared');
+  return Promise.all(
+    shares.map(async (share) => ({
+      ...share,
+      account: share.account ?? (await deviceDb.get('kv', ownerKey(share.id))) ?? null,
+    })),
+  );
+}
+/** Make an account the owner of these shares, for good. Returns those that are its own now. */
+export async function claimShares(shares, accountId) {
+  const free = shares.filter((share) => share.account == null);
+  const held = await deviceDb.claim(
+    'kv',
+    free.map((share) => ownerKey(share.id)),
+    accountId,
+  );
+  return shares.filter((share) => share.account === accountId || held.includes(ownerKey(share.id)));
+}
+export async function removeShare(id) {
+  await deviceDb.remove('shared', id);
+  await deviceDb.remove('kv', ownerKey(id));
+}
 
 const accounts = new Map();
 /** The private storage of one GitHub account, by its numeric ID (names can be changed and reused). */

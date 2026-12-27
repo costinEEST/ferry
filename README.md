@@ -140,6 +140,8 @@ Installing is what puts Ferry in Android's share menu. It can take a minute to a
 
 **When a device is removed** while it is chosen under **To**, Ferry asks you to choose again and never sends to everyone instead. Files you add before you choose wait under **Not sent yet**.
 
+**Whose file is it?** A file shared while signed out is shown to whoever signs in next in that browser. Once an account presses Send, it belongs to that account, also if it can't be sent yet, and no other account sees it.
+
 **Interrupted downloads** continue from where they stopped, as soon as both devices have Ferry open again.
 
 ## How it works

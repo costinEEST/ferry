@@ -20,7 +20,17 @@ import {
   splitOffers,
   takeWhatFits,
 } from './queue.js';
-import { claimLegacy, deviceDb, openAccount, openFolder, removeFile, unclaimedLegacy } from './store.js';
+import {
+  claimLegacy,
+  claimShares,
+  deviceDb,
+  openAccount,
+  openFolder,
+  removeFile,
+  removeShare,
+  unclaimedLegacy,
+  waitingShares,
+} from './store.js';
 import { give, receive } from './transfer.js';
 import { cleanFileName, countFiles, formatSize, fromBase64Url, listNames, wait } from './utils.js';
 
@@ -234,7 +244,7 @@ async function start() {
 async function welcome() {
   pages.postMessage(null);
   await deviceDb.remove('kv', 'account');
-  const waiting = (await deviceDb.all('shared')).filter((s) => isFresh(s));
+  const waiting = (await waitingShares()).filter((s) => isFresh(s));
   $('waiting-shares').hidden = !waiting.length;
   $('waiting-shares').textContent =
     `${countFiles(waiting.length)} shared to Ferry ${waiting.length === 1 ? 'is' : 'are'} waiting. Sign in to choose where to send ${waiting.length === 1 ? 'it' : 'them'}.`;
@@ -494,7 +504,7 @@ async function offer(files, to) {
 
 /* Files from the share menu wait on this device until they are in the outbox. */
 async function loadShares() {
-  const all = [...(await deviceDb.all('shared')), ...unstored].sort(inShareOrder);
+  const all = [...(await waitingShares()), ...unstored].sort(inShareOrder);
   for (const share of all) if (!isFresh(share)) await dropShare(share.id);
   const taken = (share) => (sharing && share.batch === sharing) || outbox.some((item) => item.share === share.id);
   if (ended) return;
@@ -504,12 +514,18 @@ async function loadShares() {
 
 async function dropShare(id) {
   unstored = unstored.filter((share) => share.id !== id);
-  await deviceDb.remove('shared', id);
+  await removeShare(id);
 }
 
 async function sendShares(list, to) {
+  // First of all they become this account's. Whatever goes wrong after this, no other account will see them.
+  try {
+    list = await claimShares(list, account.id);
+  } catch {
+    return toast('There is not enough free space to send this. Free some up, then try again.');
+  }
   await sweep();
-  if (ended) return;
+  if (ended || !list.length) return;
   if (!canReach(to)) {
     render();
     return askWhere(to, list.length);
@@ -537,7 +553,7 @@ async function moveToOutbox(list, to) {
 /** Shared while signed in: the user has just picked Ferry, so send it without asking again. */
 async function sendSharedNow() {
   if (!hub.online) await new Promise((resolve) => hub.addEventListener('ready', resolve, { once: true }));
-  const batch = (await deviceDb.all('shared'))
+  const batch = (await waitingShares())
     .sort(inShareOrder)
     .filter((s) => s.batch === sharing && s.account === account.id);
   if (ended) return;

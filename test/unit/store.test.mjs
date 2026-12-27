@@ -1,7 +1,15 @@
 import 'fake-indexeddb/auto';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { claimLegacy, deviceDb, openAccount, unclaimedLegacy } from '../../public/store.js';
+import {
+  claimLegacy,
+  claimShares,
+  deviceDb,
+  openAccount,
+  removeShare,
+  unclaimedLegacy,
+  waitingShares,
+} from '../../public/store.js';
 
 test('each account has its own database and folder', async () => {
   const [one, two] = await Promise.all([openAccount(1), openAccount(2)]);
@@ -57,4 +65,25 @@ test('data from version 1.0 is found, trimmed, and goes to one account only', as
     [['new', 2]],
   );
   assert.equal(await unclaimedLegacy(), null, 'a second account cannot claim it');
+});
+
+test('a share belongs to the first account that sends it, and its record is not written again', async () => {
+  for (const [id, account] of [
+    ['free', null],
+    ['taken', 2],
+  ])
+    await deviceDb.put('shared', { id, account, at: Date.now() });
+  const put = deviceDb.put;
+  deviceDb.put = () => assert.fail('the file would be copied');
+  const names = (shares) => shares.map((s) => s.id).sort();
+  try {
+    assert.deepEqual(names(await claimShares(await waitingShares(), 1)), ['free']);
+    assert.deepEqual(names(await claimShares([{ id: 'free', account: null }], 2)), [], 'also with an old copy');
+    assert.deepEqual(names(await claimShares([{ id: 'free', account: null }], 1)), ['free']);
+  } finally {
+    deviceDb.put = put;
+  }
+  assert.equal((await waitingShares()).find((s) => s.id === 'free').account, 1);
+  for (const id of ['free', 'taken']) await removeShare(id);
+  assert.equal(await deviceDb.get('kv', 'share-owner:free'), undefined);
 });

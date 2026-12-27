@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { pairingCode, ready, signIn, signOut, startBrowsers, waitForProgress } from '../helpers/browser.mjs';
+import { pairingCode, ready, share, signIn, signOut, startBrowsers, waitForProgress } from '../helpers/browser.mjs';
 import { connect, cookieFor, FRIEND, OWNER, startServer } from '../helpers/server.mjs';
 
 let server;
@@ -16,7 +16,7 @@ before(async () => {
   browsers = startBrowsers(base);
 });
 after(async () => {
-  await browsers?.stop(passed < 5);
+  await browsers?.stop(passed < 6);
   await server?.stop();
 });
 
@@ -164,6 +164,60 @@ test('a page left open for one account stops when another signs in, and shows no
 
   watcher.ws.close();
   await shared.close();
+  passed++;
+});
+
+test('a share that an account has sent is never shown to another, also when storage or the list is full', async () => {
+  const { context, page, close } = await browsers.device('full');
+  const user = { id: 503, login: OWNER.login };
+  const waiting = page.locator('#shares-text');
+  await enter(page, user);
+  await ready(page);
+  const many = Array.from({ length: 99 }, (_, i) => file(`filler${i}.txt`, 'x'));
+  await page.setInputFiles('#picker', many);
+  while ((await page.evaluate(async () => (await (await ferry()).db.all('outbox')).length)) < 99)
+    await page.waitForTimeout(50);
+  await signOut(page);
+  await share(page, [
+    ['no-room-for-a-copy.txt', '1'],
+    ['list-is-full.txt', '2'],
+  ]);
+  await signIn(page);
+  await waiting.filter({ hasText: 'no-room-for-a-copy.txt and list-is-full.txt' }).waitFor();
+
+  // Not even the owner can be saved: nothing is sent.
+  await page.evaluate(async () => {
+    const { deviceDb, db } = await ferry();
+    const full = async () => {
+      throw new DOMException('Full', 'QuotaExceededError');
+    };
+    const { claim } = deviceDb;
+    const { put } = db;
+    deviceDb.claim = full;
+    globalThis.makeRoom = () => {
+      deviceDb.claim = claim;
+    };
+    db.put = (store, ...rest) => (store === 'outbox' ? full() : put(store, ...rest));
+  });
+  await page.locator('#send-shares').click();
+  await page.getByText('not enough free space to send').waitFor();
+  assert.equal(await page.locator('#sent li').count(), 99);
+
+  // One is sent without a copy in the list, the other doesn't fit.
+  await page.evaluate(() => globalThis.makeRoom());
+  await page.locator('#send-shares').click();
+  await page.locator('#sent .name', { hasText: 'no-room-for-a-copy.txt' }).waitFor();
+  await waiting.filter({ hasText: /: list-is-full.txt$/ }).waitFor();
+
+  await signOut(page);
+  await enter(page, FRIEND);
+  await page.getByRole('heading', { name: /Ready to download|Pair this device/ }).waitFor();
+  assert.equal(await page.locator('#shares').isVisible(), false);
+  assert.equal(await waiting.textContent(), '');
+  await context.clearCookies();
+  await enter(page, user);
+  await waiting.filter({ hasText: 'no-room-for-a-copy.txt and list-is-full.txt' }).waitFor();
+  await close();
   passed++;
 });
 
