@@ -92,7 +92,7 @@ export function startBrowsers(base) {
 }
 
 /* ---------- things a person does ---------- */
-export const ready = (page) => page.getByRole('heading', { name: 'Ready to download' }).waitFor();
+export const ready = (page) => page.getByRole('heading', { name: 'From your other devices' }).waitFor();
 export const signIn = (page) => page.getByRole('link', { name: 'Sign in with GitHub' }).click();
 export async function signOut(page) {
   await page.getByRole('button', { name: 'Devices', exact: true }).click();
@@ -107,21 +107,28 @@ export async function pairingCode(page) {
   return code;
 }
 /** What Android does when you pick Ferry in the share menu. */
-export async function share(page, files) {
+export async function share(page, files, words = {}) {
   await page.evaluate(() => navigator.serviceWorker.ready);
   await Promise.all([
     page.waitForEvent('load'),
-    page.evaluate((list) => {
-      const form = document.createElement('form');
-      Object.assign(form, { method: 'post', action: '/share', enctype: 'multipart/form-data' });
-      const input = Object.assign(document.createElement('input'), { type: 'file', name: 'files', multiple: true });
-      const data = new DataTransfer();
-      for (const [name, text] of list) data.items.add(new File([text], name, { type: 'text/plain' }));
-      input.files = data.files;
-      form.append(input);
-      document.body.append(form);
-      form.submit();
-    }, files),
+    page.evaluate(
+      ([list, words]) => {
+        const form = document.createElement('form');
+        Object.assign(form, { method: 'post', action: '/share', enctype: 'multipart/form-data' });
+        const input = Object.assign(document.createElement('input'), { type: 'file', name: 'files', multiple: true });
+        const data = new DataTransfer();
+        for (const [name, text] of list) data.items.add(new File([text], name, { type: 'text/plain' }));
+        input.files = data.files;
+        if (list.length) form.append(input);
+        for (const [name, value] of Object.entries(words)) {
+          const field = Object.assign(document.createElement('textarea'), { name, value });
+          form.append(field);
+        }
+        document.body.append(form);
+        form.submit();
+      },
+      [files, words],
+    ),
   ]);
 }
 

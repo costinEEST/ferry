@@ -1,0 +1,62 @@
+// Values shared by the page, the service worker, the Worker and the tests. No imports and no side effects.
+
+export const SECOND = 1000;
+export const MINUTE = 60 * SECOND;
+export const DAY = 24 * 60 * MINUTE;
+
+/* Files on offer */
+export const OFFER_LIFETIME = DAY;
+export const SWEEP_EVERY = MINUTE;
+export const MAX_ITEMS = 100;
+export const MAX_FILE_NAME = 200;
+export const MAX_NOTIFIED_NAME = 120;
+export const MAX_FILE_TYPE = 100;
+
+/* Devices */
+export const MAX_DEVICES = 20;
+export const MAX_DEVICE_NAME = 40;
+
+/** Why the server closed a WebSocket for good. The page explains these instead of reconnecting. */
+export const CLOSE = {
+  otherTab: 4001,
+  pairingReset: 4002,
+  removed: 4003,
+  tooManyDevices: 4004,
+  accountChanged: 4005,
+};
+
+/* Connection to the hub */
+/** The server closes the connection on a longer message. */
+export const MAX_MESSAGE = 64 * 1024;
+/** What a page understands. 1: a list of files is one message. 2: it can come in parts. */
+export const PROTOCOL = 2;
+/** A longer list of files is sent in parts. Encryption and base64 add about a third. */
+export const MAX_OFFER_BYTES = 40 * 1024;
+export const PING_EVERY = 20 * SECOND;
+export const PONG_TIMEOUT = MINUTE;
+export const WAKE_TIMEOUT = 4 * SECOND;
+export const RETRY_MIN = SECOND;
+export const RETRY_MAX = 30 * SECOND;
+
+/* Transfers */
+export const CHUNK = 64 * 1024;
+export const READ = 1024 * 1024;
+export const WINDOW = 8 * 1024 * 1024;
+export const CONNECT_TIMEOUT = 15 * SECOND;
+export const STALL_TIMEOUT = 20 * SECOND;
+export const LINGER = 1500;
+// STUN only tells a device its own public address. Files never pass through it.
+export const STUN_SERVERS = ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'];
+
+/* Storage in the browser */
+export const DEVICE_DB = 'ferry-device';
+/** Open pages tell each other here which account is signed in. */
+export const ACCOUNT_CHANNEL = 'ferry-account';
+/** Held by the page that is changing this browser's one push subscription. */
+export const PUSH_LOCK = 'ferry-push';
+export const PUSH_LOCK_TIMEOUT = 5 * SECOND;
+export const ACCOUNT_DB_PREFIX = 'ferry-account-';
+export const FOLDER_PREFIX = 'incoming-';
+/** Version 1.0 kept everything here, whoever was signed in. */
+export const LEGACY_DB = 'ferry';
+export const LEGACY_FOLDER = 'incoming';

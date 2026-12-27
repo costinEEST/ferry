@@ -61,13 +61,14 @@
         <span class="with-mouse"><strong>Drop files here</strong>or click to choose them</span>
         <span class="with-touch"><strong>Choose files</strong>or share them to Ferry from another app</span>
       </label>
+      <button type="button" id="open-text" class="plain">Send text or a link</button>
       <p id="keep-open" hidden></p>
       <p id="outdated" class="problem" role="status" hidden></p>
       <ul id="sent" class="cargo"></ul>
     </section>
 
     <section id="receive" aria-labelledby="receive-title">
-      <div class="heading"><h2 id="receive-title">Ready to download</h2><button type="button" id="download-all" class="plain" hidden>Download all</button></div>
+      <div class="heading"><h2 id="receive-title">From your other devices</h2><button type="button" id="download-all" class="plain" hidden>Download all</button></div>
       <ul id="arrivals" class="cargo"></ul>
       <p id="no-arrivals" class="empty"></p>
       <details id="trouble">
@@ -86,6 +87,13 @@
       <button type="button" id="rename" class="plain">Rename this device</button>
       <button type="button" id="push-toggle" class="plain"></button>
     </div>
+    <fieldset id="share-to">
+      <legend>When you share from another app</legend>
+      <label><input type="radio" name="share-to" value="all"> Send to all my devices</label>
+      <label><input type="radio" name="share-to" value="ask"> Ask me where to send</label>
+      <label><input type="radio" name="share-to" value="last"> <span id="share-to-last">Send to the device I chose last</span></label>
+    </fieldset>
+    <label class="check"><input type="checkbox" id="hide-words"> Hide text previews in the list of what I send</label>
     <section aria-labelledby="add-title">
       <h3 id="add-title">Add a device</h3>
       <button type="button" id="show-code" class="button">Show pairing code</button>
@@ -101,6 +109,16 @@
       </div>
     </section>
     <p class="aside">Signed in as <span id="login"></span>. <button type="button" id="logout" class="link">Sign out</button></p>
+  </dialog>
+
+  <dialog id="text-dialog" aria-labelledby="text-title">
+    <div class="heading"><h2 id="text-title">Send text or a link</h2><button type="button" id="close-text" class="plain">Close</button></div>
+    <form id="text-form">
+      <label for="text">Text</label>
+      <textarea id="text" rows="4" aria-describedby="text-error" autofocus></textarea>
+      <p id="text-error" class="problem" role="alert"></p>
+      <button type="submit" id="send-text" class="button"></button>
+    </form>
   </dialog>
 
   <div id="veil" hidden><p>Drop to send</p></div>

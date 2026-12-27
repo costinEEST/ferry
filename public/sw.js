@@ -1,9 +1,9 @@
 // A module, so it shares its code with the page.
 import { unseal } from './crypto.js';
-import { deviceDb, openAccount } from './store.js';
-import { formatSize } from './utils.js';
+import { deviceDb, openAccount, shareChoice } from './store.js';
+import { describeNews, joinShared, textToSend } from './text.js';
 
-const CACHE = 'ferry-v2';
+const CACHE = 'ferry-v3';
 const SHELL = [
   '/',
   '/style.css',
@@ -12,6 +12,7 @@ const SHELL = [
   '/crypto.js',
   '/queue.js',
   '/store.js',
+  '/text.js',
   '/utils.js',
   '/hub.js',
   '/transfer.js',
@@ -72,20 +73,30 @@ self.addEventListener('fetch', (event) => {
 async function receiveShare(request) {
   try {
     const form = await request.formData();
-    const files = form.getAll('files').filter((f) => f instanceof File);
-    if (!files.length) {
-      const words = ['title', 'text', 'url']
-        .map((k) => form.get(k))
-        .filter(Boolean)
-        .join('\n');
-      if (words) files.push(new File([words], 'Shared text.txt', { type: 'text/plain' }));
-    }
-    if (!files.length) return Response.redirect('/?share=empty', 303);
+    const things = form
+      .getAll('files')
+      .filter((f) => f instanceof File && (f.name || f.size))
+      .map((file) => ({ file }));
+    // A caption or link that came with the files goes along as a text of its own, after them.
+    const names = things.map(({ file }) => file.name);
+    const [title, text, url] = ['title', 'text', 'url'].map((name) => form.get(name));
+    const words = textToSend(joinShared({ title, text, url, names }));
+    // Marked here, because a very long one is an ordinary file from now on. The other device doesn't need to know.
+    if (words) things.push(things.length ? { ...words, caption: true } : words);
+    if (!things.length) return Response.redirect('/?share=empty', 303);
     // Note who was signed in, so that another account on this browser never sees the files.
     const account = (await deviceDb.get('kv', 'account')) ?? null;
+    // Kept with the files, so that a reload or a changed setting can't send them somewhere else.
+    // When nobody is signed in, or it can't be read, the user is asked.
+    const to =
+      account === null
+        ? 'ask'
+        : await openAccount(account)
+            .then(({ db }) => shareChoice(db))
+            .catch(() => 'ask');
     const batch = crypto.randomUUID();
-    for (const [n, file] of files.entries()) {
-      await deviceDb.put('shared', { id: crypto.randomUUID(), batch, n, account, file, at: Date.now() });
+    for (const [n, thing] of things.entries()) {
+      await deviceDb.put('shared', { id: crypto.randomUUID(), batch, n, account, to, ...thing, at: Date.now() });
     }
     return Response.redirect(`/?share=ready&batch=${batch}`, 303);
   } catch (error) {
@@ -110,11 +121,7 @@ self.addEventListener('push', (event) => {
         const [keys, me] = await Promise.all([db.get('kv', 'keys'), db.get('kv', 'deviceId')]);
         const news = await unseal(keys.seal, from, me, sealed);
         if ((await deviceDb.get('kv', 'account')) !== account) throw new Error('Someone else signed in');
-        title = news.count > 1 ? `${news.count} files from ${news.device}` : news.name;
-        body =
-          news.count > 1
-            ? `${formatSize(news.size)}. Open to download.`
-            : `${formatSize(news.size)} from ${news.device}. Open to download.`;
+        ({ title, body } = describeNews(news));
         tag = from;
       } catch {
         /* still show something: the browser requires it */
