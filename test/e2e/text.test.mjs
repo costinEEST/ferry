@@ -72,7 +72,8 @@ async function tidy() {
         .waitFor({ state: 'detached' });
     }
     // Also from storage: a page that is opened before that would find it again, and offer it.
-    while (await page.evaluate(async () => (await (await ferry()).db.all('outbox')).length)) await page.waitForTimeout(20);
+    while (await page.evaluate(async () => (await (await ferry()).db.all('outbox')).length))
+      await page.waitForTimeout(20);
   }
 }
 /** Another paired device, that keeps everything the hub gives it. */
