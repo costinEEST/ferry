@@ -10,6 +10,7 @@ export const SWEEP_EVERY = MINUTE;
 export const MAX_ITEMS = 100;
 export const MAX_FILE_NAME = 200;
 export const MAX_NOTIFIED_NAME = 120;
+export const MAX_FILE_TYPE = 100;
 
 /* Devices */
 export const MAX_DEVICES = 20;
@@ -25,6 +26,10 @@ export const CLOSE = {
 };
 
 /* Connection to the hub */
+/** The server closes the connection on a longer message. */
+export const MAX_MESSAGE = 64 * 1024;
+/** A longer list of files is sent in parts. Encryption and base64 add about a third. */
+export const MAX_OFFER_BYTES = 40 * 1024;
 export const PING_EVERY = 20 * SECOND;
 export const PONG_TIMEOUT = MINUTE;
 export const WAKE_TIMEOUT = 4 * SECOND;

@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { MAX_ITEMS, OFFER_LIFETIME } from '../../public/constants.js';
+import { MAX_FILE_NAME, MAX_FILE_TYPE, MAX_ITEMS, MAX_MESSAGE, OFFER_LIFETIME } from '../../public/constants.js';
+import { keysFrom, newCode, seal } from '../../public/crypto.js';
 import {
   findOffer,
   inShareOrder,
   isFresh,
+  joinOffers,
   offersFor,
   readOffers,
   sharesToConfirm,
+  splitOffers,
   takeWhatFits,
 } from '../../public/queue.js';
 
@@ -92,4 +95,43 @@ test('offers from another device are checked', () => {
   assert.deepEqual(readOffers([{ id: 'a', name: 'x/y', size: 0, extra: 1 }]), [
     { id: 'a', name: 'x_y', size: 0, type: '' },
   ]);
+});
+
+test('a full list with the longest names fits in the messages the server accepts', async () => {
+  const { seal: key } = await keysFrom(newCode());
+  const id = crypto.randomUUID();
+  for (const letter of ['船', '\ud800', '"', 'a']) {
+    const outbox = Array.from({ length: MAX_ITEMS }, () =>
+      item(id, { name: letter.repeat(MAX_FILE_NAME), type: 'x'.repeat(5000), size: Number.MAX_SAFE_INTEGER }),
+    );
+    const parts = splitOffers(offersFor(outbox, 'phone', { now }));
+    assert.equal(parts.flat().length, MAX_ITEMS);
+    assert.equal(parts[0][0].type.length, MAX_FILE_TYPE);
+    for (const [part, items] of parts.entries()) {
+      const data = { t: 'items', items, ask: true, list: id, part, parts: parts.length };
+      const message = JSON.stringify({ type: 'signal', to: id, sealed: await seal(key, id, id, data) });
+      assert.ok(message.length < MAX_MESSAGE, `${message.length} characters`);
+    }
+  }
+  assert.deepEqual(splitOffers([]), [[]], 'an empty list is still sent, to withdraw everything');
+});
+
+test('a list in parts is used only when all of it has arrived', () => {
+  const unfinished = new Map();
+  const send = (from, list, part, parts, items) => joinOffers(unfinished, { from, list, part, parts, items });
+  assert.equal(send('a', 'one', 0, 2, [1]), null);
+  assert.equal(send('b', 'other', 1, 2, [9]), null, 'devices are kept apart');
+  assert.deepEqual(send('a', 'one', 1, 2, [2]), [1, 2]);
+  assert.equal(send('a', 'two', 0, 2, [3]), null);
+  assert.equal(send('a', 'three', 0, 2, [4]), null);
+  assert.deepEqual(send('a', 'three', 1, 2, [5]), [4, 5], 'a newer list replaces an unfinished one');
+  assert.deepEqual(joinOffers(unfinished, { from: 'a', items: [6] }), [6], 'one message can be the whole list');
+  for (const [part, parts] of [
+    [2, 2],
+    [-1, 2],
+    [0, 0],
+    [0, 1e9],
+    ['0', 2],
+  ])
+    assert.equal(send('a', 'bad', part, parts, []), null);
 });

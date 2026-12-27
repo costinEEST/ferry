@@ -4,7 +4,6 @@ export const STATE_COOKIE = '__Host-ferry-state';
 export const SESSION_SECONDS = 90 * 24 * 3600;
 export const STATE_SECONDS = 600;
 
-export const MAX_MESSAGE = 64 * 1024;
 export const MAX_SEALED_PUSH = 2500;
 /** A device that hasn't answered a keep-alive for this long counts as offline. */
 export const STALE_AFTER = 90_000;

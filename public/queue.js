@@ -1,6 +1,6 @@
 // The rules for what is on offer, to whom and for how long. Pure functions, so they can be tested on their own.
-import { MAX_ITEMS, OFFER_LIFETIME } from './constants.js';
-import { cleanFileName } from './utils.js';
+import { MAX_FILE_TYPE, MAX_ITEMS, MAX_OFFER_BYTES, OFFER_LIFETIME } from './constants.js';
+import { cleanFileName, toBytes } from './utils.js';
 
 export const isFresh = ({ at }, now = Date.now()) => now - at < OFFER_LIFETIME;
 
@@ -16,7 +16,7 @@ const isFor = (item, peer) => !item.to || item.to.includes(peer);
 export const offersFor = (outbox, peer, { now = Date.now(), isMoving = () => false } = {}) =>
   outbox
     .filter((item) => isFor(item, peer) && !item.got.includes(peer) && (isFresh(item, now) || isMoving(item)))
-    .map(({ id, name, size, type, at }) => ({ id, name, size, type, at }));
+    .map(({ id, name, size, type, at }) => ({ id, name, size, type: type.slice(0, MAX_FILE_TYPE), at }));
 
 /** The file a device asked for, if we still offer it to that device. */
 export const findOffer = (outbox, id, peer, now = Date.now()) =>
@@ -33,4 +33,45 @@ export const inShareOrder = (a, b) => a.at - b.at || (a.n ?? 0) - (b.n ?? 0);
 export const readOffers = (items) =>
   (Array.isArray(items) ? items : [])
     .filter((raw) => typeof raw?.id === 'string' && Number.isSafeInteger(raw.size) && raw.size >= 0)
-    .map((raw) => ({ id: raw.id, name: cleanFileName(raw.name), size: raw.size, type: String(raw.type || '') }));
+    .map((raw) => ({
+      id: raw.id,
+      name: cleanFileName(raw.name),
+      size: raw.size,
+      type: String(raw.type || '').slice(0, MAX_FILE_TYPE),
+    }));
+
+/** Cut a list of offers into parts that each fit in one message. An empty list is one empty part. */
+export function splitOffers(items, max = MAX_OFFER_BYTES) {
+  const parts = [[]];
+  let size = 0;
+  for (const item of items) {
+    const bytes = toBytes(JSON.stringify(item)).length + 1;
+    if (size + bytes > max && parts.at(-1).length) {
+      parts.push([]);
+      size = 0;
+    }
+    parts.at(-1).push(item);
+    size += bytes;
+  }
+  return parts;
+}
+
+/** Put the parts back together. Returns the whole list, or null while some of it is missing: a file that is not
+    on the list counts as withdrawn, so half a list must never be used. `unfinished` is a Map kept by the caller. */
+export function joinOffers(unfinished, { from, items, list, part, parts = 1 }) {
+  if (parts === 1) {
+    unfinished.delete(from);
+    return items;
+  }
+  if (!Number.isInteger(parts) || parts < 1 || parts > MAX_ITEMS) return null;
+  if (!Number.isInteger(part) || part < 0 || part >= parts || !Array.isArray(items)) return null;
+  let waiting = unfinished.get(from);
+  if (waiting?.list !== list || waiting.parts !== parts) {
+    waiting = { list, parts, got: new Map() }; // a newer list replaces one that never arrived in full
+    unfinished.set(from, waiting);
+  }
+  waiting.got.set(part, items);
+  if (waiting.got.size < parts) return null;
+  unfinished.delete(from);
+  return Array.from({ length: parts }, (_, i) => waiting.got.get(i)).flat();
+}

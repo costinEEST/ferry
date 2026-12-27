@@ -1,7 +1,17 @@
-import { CLOSE, MAX_ITEMS, MAX_NOTIFIED_NAME, SWEEP_EVERY } from './constants.js';
+import { CLOSE, MAX_FILE_NAME, MAX_ITEMS, MAX_NOTIFIED_NAME, SWEEP_EVERY } from './constants.js';
 import { cleanCode, keysFrom, newCode } from './crypto.js';
 import { HubLink } from './hub.js';
-import { findOffer, inShareOrder, isFresh, offersFor, readOffers, sharesToConfirm, takeWhatFits } from './queue.js';
+import {
+  findOffer,
+  inShareOrder,
+  isFresh,
+  joinOffers,
+  offersFor,
+  readOffers,
+  sharesToConfirm,
+  splitOffers,
+  takeWhatFits,
+} from './queue.js';
 import { claimLegacy, deviceDb, openAccount, openFolder, removeFile, unclaimedLegacy } from './store.js';
 import { give, receive } from './transfer.js';
 import { cleanFileName, countFiles, formatSize, fromBase64Url, listNames, wait } from './utils.js';
@@ -17,6 +27,7 @@ let target = 'all';
 let outbox = []; // files we offer: { id, name, size, type, at, to: null | [ids], got: [ids], file, unsaved, share }
 const giving = new Map(); // `${item}:${peer}` -> bytes confirmed
 const inbox = new Map(); // `${peer}:${item}` -> { id, peer, from, item, state, have, storeAs, at, problem }
+const partLists = new Map(); // peer -> a list of offers that has not arrived in full
 const running = new Map(); // inbox id -> AbortController
 
 /* ---------- small helpers ---------- */
@@ -332,7 +343,7 @@ async function sendFiles(files) {
   const to = target !== 'all' && hub.device(target) ? [target] : null;
   const items = accepted.map((file) => ({
     id: crypto.randomUUID(),
-    name: file.name.slice(0, 200),
+    name: file.name.slice(0, MAX_FILE_NAME),
     size: file.size,
     type: file.type,
     at: Date.now(),
@@ -422,7 +433,10 @@ $('drop-shares').onclick = async () => {
 
 function sendItems(peer, ask = false) {
   const items = offersFor(outbox, peer, { isMoving: (item) => isGiving(item, peer) });
-  return hub.signal(peer, { t: 'items', items, ask });
+  const lists = splitOffers(items);
+  const list = crypto.randomUUID();
+  for (const [part, some] of lists.entries())
+    hub.signal(peer, { t: 'items', items: some, ask, list, part, parts: lists.length });
 }
 const shareOutbox = () => {
   for (const peer of hub.others) if (peer.online) sendItems(peer.id);
@@ -476,7 +490,10 @@ async function dropCopies(item) {
 }
 
 /* ---------- receiving ---------- */
-function onItems({ detail: { from, items, ask } }) {
+function onItems({ detail }) {
+  const { from, ask } = detail;
+  const items = joinOffers(partLists, detail);
+  if (!items) return;
   const now = new Set();
   let added = 0;
   for (const item of readOffers(items)) {

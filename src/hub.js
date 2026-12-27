@@ -1,7 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
-import { CLOSE, MAX_DEVICES } from '../public/constants.js';
+import { CLOSE, MAX_DEVICES, MAX_MESSAGE } from '../public/constants.js';
 import { cleanDeviceName } from '../public/utils.js';
-import { MAX_MESSAGE, MAX_SEALED_PUSH, STALE_AFTER } from './constants.js';
+import { MAX_SEALED_PUSH, STALE_AFTER } from './constants.js';
 import { isPushEndpoint, sendPush } from './push.js';
 
 /**

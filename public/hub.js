@@ -14,6 +14,7 @@ export class HubLink extends EventTarget {
   #delay = RETRY_MIN;
   #stopped = false;
   #queue = Promise.resolve();
+  #out = Promise.resolve();
   #lastPong = 0;
 
   constructor(accountId, deviceId, describe) {
@@ -130,8 +131,13 @@ export class HubLink extends EventTarget {
     return this.devices.find((d) => d.id === id);
   }
 
-  async signal(to, data) {
-    this.send({ type: 'signal', to, sealed: await seal(this.#keys.seal, this.id, to, data) });
+  /** One at a time: encryption is asynchronous, and the other device must get messages in the order we sent them. */
+  signal(to, data) {
+    const sent = this.#out.then(async () =>
+      this.send({ type: 'signal', to, sealed: await seal(this.#keys.seal, this.id, to, data) }),
+    );
+    this.#out = sent.catch(() => {});
+    return sent;
   }
   async notify(ids, news) {
     const messages = await Promise.all(

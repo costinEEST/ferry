@@ -29,7 +29,7 @@ before(async () => {
   await ready(phone.page);
 });
 after(async () => {
-  await browsers?.stop(passed < 6);
+  await browsers?.stop(passed < 7);
   await server?.stop();
 });
 
@@ -120,6 +120,31 @@ test('a share that does not fit in a full list is kept, not lost', async () => {
   await arrived('waits-1.txt');
   await arrived('waits-2.txt');
   assert.equal(await staged(), 0);
+  passed++;
+});
+
+test('a full list of long names in another script arrives whole, without losing the connection', async () => {
+  const connections = [];
+  for (const { page } of [laptop, phone]) page.on('websocket', () => connections.push(page.url()));
+  while (await laptop.page.locator('#sent li').count())
+    await laptop.page.locator('#sent li button', { hasText: 'Remove' }).first().click();
+  const names = Array.from({ length: 100 }, (_, i) => `${'船'.repeat(190)}${i}.txt`);
+  const offered = phone.page.locator('#arrivals .name', { hasText: '船' });
+  await laptop.page.setInputFiles(
+    '#picker',
+    names.map((name) => ({ name, mimeType: 'text/plain', buffer: Buffer.from('x') })),
+  );
+  await offered.nth(99).waitFor();
+  assert.deepEqual((await offered.allTextContents()).sort(), [...names].sort());
+  await laptop.page.waitForTimeout(1500); // a refused message would have led to a new connection by now
+  assert.deepEqual(connections, []);
+
+  await laptop.page.getByRole('button', { name: `Remove ${names[0]}`, exact: true }).click();
+  await phone.page.locator('#arrivals .name', { hasText: names[0] }).waitFor({ state: 'detached' });
+  assert.equal(await offered.count(), 99);
+  await laptop.page.evaluate(async () => {
+    for (const b of document.querySelectorAll('#sent button')) if (b.textContent === 'Remove') b.click();
+  });
   passed++;
 });
 
