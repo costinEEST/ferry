@@ -1,2 +1,345 @@
-# ferry
-Share files in the same LAN
+# Ferry
+
+Send files straight from one of your devices to another. Drop a file on the page on your laptop and download it on your phone or tablet, or share a file from Android's share menu and download it on your laptop.
+
+- **Nothing is uploaded.** Files go directly between your devices over Wi-Fi or a hotspot, using WebRTC. Cloudflare only introduces the devices to each other.
+- **Plain HTML, CSS and JavaScript.** There is no framework, no build step and no runtime dependency.
+- **Free.** It uses the Cloudflare Workers Free plan, GitHub sign-in and the browsers' own push services. None of them need a card.
+
+## Contents
+
+- [What you need](#what-you-need)
+- [Install and deploy](#install-and-deploy)
+- [Automatic deploys](#automatic-deploys)
+- [Add your devices](#add-your-devices)
+- [Use it](#use-it)
+- [How it works](#how-it-works)
+- [Limitations](#limitations)
+- [Troubleshooting](#troubleshooting)
+- [Privacy and security](#privacy-and-security)
+- [Configuration](#configuration)
+- [Secrets](#secrets)
+- [Development](#development)
+- [Tests](#tests)
+- [Project structure](#project-structure)
+- [Credits and license](#credits-and-license)
+
+## What you need
+
+- [Node.js](https://nodejs.org) 22 or newer
+- A free [Cloudflare](https://dash.cloudflare.com/sign-up) account
+- A GitHub account. This copy is set up for [`costinEEST`](https://github.com/costinEEST)
+- Chrome or Edge on the devices you want to share from. See [Limitations](#limitations) for other browsers
+
+## Install and deploy
+
+1. **Get the code and create the keys.**
+
+   ```sh
+   git clone git@github.com:costinEEST/ferry.git
+   cd ferry
+   npm install
+   npm run setup
+   ```
+
+   `npm run setup` creates `.dev.vars` for your computer and `.prod.vars` for the live site. Both hold secrets, and Git ignores them. [Secrets](#secrets) explains what is in them.
+
+2. **Deploy.**
+
+   ```sh
+   npx wrangler login
+   npm run deploy
+   ```
+
+   Note the address it prints, such as `https://ferry.your-name.workers.dev`.
+
+3. **Create the GitHub sign-in.** Open [GitHub > Settings > Developer settings > OAuth Apps](https://github.com/settings/developers) and choose **New OAuth app**.
+   - Homepage URL: your address
+   - Authorization callback URL: your address followed by `/auth/callback`
+
+   Generate a client secret. Put the client ID and the secret in `.prod.vars`.
+
+4. **Upload the secrets.**
+
+   ```sh
+   npm run secrets
+   ```
+
+   They are now stored in Cloudflare. Save a copy of `.prod.vars` in a password manager, then delete the file.
+
+5. **Open your address and sign in.** Only the accounts in `ALLOWED_GITHUB_IDS` can. See [Configuration](#configuration) to change them.
+
+To update later, pull the new code and run `npm install` and `npm run deploy` again, or set up [automatic deploys](#automatic-deploys). Then reload Ferry on every device. After updating from version 1.1 or older, you also have to sign in again.
+
+## Automatic deploys
+
+Once this is set up, merging to `main` puts the change live:
+
+1. You open a pull request.
+2. GitHub Actions runs the lint and every test (`.github/workflows/test.yml`). It has no secrets and can't deploy.
+3. You merge the pull request.
+4. Cloudflare Workers Builds sees the change on `main`, runs the quick tests, and deploys with Wrangler.
+
+**Why this way?** Cloudflare makes and keeps the token that deploys, so none is stored in GitHub. The site delivers the code that handles your files, so anyone who can change `main` can change what your devices run. That is why the steps below protect it.
+
+### Set it up once
+
+Do the first deploy by hand, as in [Install and deploy](#install-and-deploy), and have `.github/workflows/test.yml` on `main`.
+
+1. **Protect `main` first.** In the GitHub repository, open **Settings > Rules > Rulesets** and add a branch ruleset.
+   - Enforcement: **Active**. Target: the default branch. Leave the bypass list empty
+   - Turn on **Require a pull request before merging**, with 0 approvals if you work alone
+   - Turn on **Require status checks to pass** and add `test`
+   - Under it, turn on **Require branches to be up to date before merging**, so the tests cover what `main` will be after the merge
+   - Keep **Block force pushes** on
+2. **Connect the repository.** In the Cloudflare dashboard, open **Workers & Pages > ferry > Settings > Builds** and choose **Connect**. When GitHub asks, give Cloudflare access to this repository only.
+
+   | Setting | Value |
+   |---|---|
+   | Git branch | `main` |
+   | Build command | Leave empty |
+   | Deploy command | `npm run lint && npm run test:unit && npx wrangler deploy` |
+   | Enable Preview Builds (under **Branch control**) | Off, so only `main` is built |
+   | API token | Let Cloudflare create it |
+
+   The `&&` matters: if a check fails, the deploy doesn't run. The Worker's name in Cloudflare must match `name` in `wrangler.jsonc`, which is `ferry`.
+3. **Try it.** Merge a small change, then open the Worker's **Deployments** page, choose **View build history**, and check your site.
+
+Leave the build variables empty. The site's own [secrets](#secrets) are already in Cloudflare, and a deploy keeps them. The browser tests run only in GitHub Actions, which is why `main` must require them.
+
+The free plan includes 3,000 build minutes a month.
+
+### Deploy by hand or go back
+
+```sh
+npm run check && npm run deploy   # deploys the files on your computer, if every test passes
+npx wrangler rollback             # puts the previous version back
+```
+
+A rollback changes only the live site. Revert the change on `main` too, or the next merge deploys it again.
+
+## Add your devices
+
+1. Open your address on the laptop and sign in. The first device creates the pairing code.
+2. Choose **Devices > Show pairing code**.
+3. Scan the QR code with the phone's camera, sign in, then tap **Install**. Do the same on the tablet.
+4. Turn on notifications on each device.
+
+Installing is what puts Ferry in Android's share menu. It can take a minute to appear there.
+
+## Use it
+
+**From the laptop:** drop files on the page, paste them, or click to choose them. Pick **All devices** or one device under **To**. The other device gets a notification. Open Ferry there and tap **Download**.
+
+**From the phone or tablet:** in any app, tap **Share** and choose **Ferry**. The file is offered to your other devices straight away.
+
+**When a share waits.** Ferry never drops a shared file without telling you. It keeps the file on the phone and shows **Not sent yet**, with a button to send it and one to discard it, when:
+
+- you were signed out when you shared it, so it asks where to send it once you sign in
+- your list was full, so only some of the files fitted
+
+**When a device is removed** while it is chosen under **To**, Ferry asks you to choose again and never sends to everyone instead. Files you add before you choose wait under **Not sent yet**.
+
+**Whose file is it?** A file shared while signed out is shown to whoever signs in next in that browser. Once an account presses Send, it belongs to that account, also if it can't be sent yet, and no other account sees it.
+
+**Interrupted downloads** continue from where they stopped, as soon as both devices have Ferry open again.
+
+## How it works
+
+```mermaid
+sequenceDiagram
+    participant L as Laptop
+    participant C as Cloudflare Worker
+    participant P as Phone
+    L->>C: Encrypted offer: file name and size
+    C->>P: Same offer, or a push notification if Ferry is closed
+    P->>C: Encrypted request with connection details
+    C->>L: Same request
+    L->>P: The file, directly over Wi-Fi or the hotspot
+```
+
+1. **Sign-in.** GitHub confirms who you are. The Worker checks your account's numeric ID against the allowed list and sets a signed cookie. It asks GitHub for no permissions and doesn't keep the token.
+2. **Finding each other.** Each GitHub account has its own Durable Object, the hub. Devices keep a WebSocket open to it. It knows the device names and who is online, and passes on messages it can't read.
+3. **Pairing.** The pairing code is a random 128-bit key that only your devices hold. File names and connection details are encrypted with it before they reach the hub.
+4. **Transfer.** The receiving device asks for a file and says how much of it it already has. The sender reads the file in pieces and never gets more than 8 MB ahead, so a 1 GB file doesn't fill the memory. The receiver writes each piece to the browser's private storage, then hands the finished file to your downloads.
+5. **Notifications.** The Worker sends a standard Web Push message. The file name in it is encrypted with your pairing key, so the push service can't read it.
+6. **Share menu.** Android gives the shared file to Ferry's service worker, which keeps it on the phone until the page has offered it. The file isn't uploaded.
+
+**Accounts are kept apart.** Everything Ferry stores in a browser belongs to one GitHub account: files, pairing keys and device ID are in a separate database and folder for each. If someone else signs in on the same browser, they start empty, and a page left open for the first account disconnects.
+
+**After a day, files go.** An offer ends 24 hours after you added the file, also while the page stays open. Received copies are cleared from Ferry's own storage after the same time. Files in your downloads folder are yours and stay.
+
+## Limitations
+
+- **Both devices need Ferry open while a file moves.** Nothing is stored in between. A notification can reach a closed phone, but the sending device must still have Ferry open when the phone asks for the file.
+- **There is no relay.** If the network keeps your devices apart, as guest Wi-Fi and some hotspots do, the transfer can't happen. Different networks sometimes work, but it isn't guaranteed.
+- **Both devices need internet access** to find each other, even though the file itself normally stays on your local network.
+- **Phones pause pages in the background.** Ferry keeps the screen on during a transfer. If you switch to another app, the transfer may stop and continue when you come back.
+- **The list holds 100 files at a time.** Zip folders before sending them.
+- **A received file takes its space twice** until you clear it or a day passes: once in Ferry and once in your downloads.
+- **One tab at a time** can send and receive on a device.
+- **Up to 20 devices** for each GitHub account.
+- **iPhone and iPad** can use the page, but iOS doesn't let web apps appear in the share menu. Notifications there need the app on the Home Screen.
+- **Private windows** may not be able to save large files.
+
+## Troubleshooting
+
+| What you see | What to do |
+|---|---|
+| "Couldn't reach the other device" | Check that both devices are on the same Wi-Fi or hotspot and not on guest Wi-Fi. Then open **Devices can't connect?** and choose **Allow local connections** on both. See below for why it asks for the microphone. |
+| Chrome or macOS asks to find devices on your local network | Allow it. On a Mac you can change it in **System Settings > Privacy & Security > Local Network**. |
+| Ferry isn't in the share menu | Install it from Chrome's menu, open it once, and wait a minute. |
+| "This list is too long for the older version of Ferry" | The other device still has a page open from before an update. Reload Ferry there. |
+| No notifications | Open **Devices** and check that they are on. Then check the browser's and Android's settings for Ferry. |
+| "That GitHub account is not on the list" | Add its ID to `ALLOWED_GITHUB_IDS` and deploy again. See [Configuration](#configuration). |
+| "This site has no GitHub keys yet" | Fill in `.prod.vars` and run `npm run secrets`. If you deleted that file, see [Secrets](#secrets). |
+| "Your sign-in changed" | Someone signed in or out in another tab, or your sign-in ended. Reload to continue. |
+| "Pair this device" | Scan the QR code from a paired device. If you have none left, choose **Start again with a new code**. |
+
+**Why the microphone?** Browsers hide a device's local address from web pages, and on some networks that stops the connection. They reveal it to pages that may use the microphone. Ferry turns the microphone off at once and records nothing.
+
+## Privacy and security
+
+- File names and connection details are encrypted with your pairing key (AES-256-GCM). Files are encrypted by WebRTC (DTLS). Because the connection details are sealed, the server can't put itself in the middle.
+- The server can see your GitHub username, device names, which devices are online, when they message each other, and their public IP addresses.
+- The server also delivers the page's code, so you are trusting your own Cloudflare account.
+- All tabs in a browser share one sign-in. When it changes, tabs opened for another account disconnect, stop their transfers and clear what they show.
+- Signing out turns off notifications on that device. Your files and pairing stay in that browser for when you sign in again, and other GitHub accounts can't open them through Ferry. Someone who can use the browser's developer tools could, so clear the site's data on a computer that isn't yours.
+- **If you lose a device,** choose **Devices > Show pairing code > Replace this code**, then pair the others again. To sign it out as well, [change `SESSION_SECRET`](#change-a-secret). That signs out every device.
+
+**Coming from version 1.0?** It didn't record which account its files belonged to. Ferry offers them only to an account whose other devices use the same pairing code, and only after you confirm that they are yours. Unclaimed files are deleted after a day.
+
+## Configuration
+
+`wrangler.jsonc`:
+
+| Setting | What it does |
+|---|---|
+| `ALLOWED_GITHUB_IDS` | Numeric IDs of the GitHub accounts that may sign in, separated by commas. Set to `3479248`, which is `costinEEST`. Each account gets its own set of devices. If the list is empty, nobody can sign in. Run `npm run deploy` after a change. |
+
+Find the ID of an account with `gh api users/NAME --jq .id`, or open `https://api.github.com/users/NAME` and look for `"id"`. Ferry uses IDs because a username can be changed and then taken by someone else.
+
+Limits and timings, such as the 24 hours and the 100 files, are in `public/constants.js`. How fast a device may send messages and notifications is in `src/constants.js`: a device that goes far over it is disconnected and connects again after a pause. These counts are kept in memory, so they start again after a deploy or when your devices have been quiet for a while.
+
+## Secrets
+
+### What they are and where they come from
+
+| Secret | How it is made | What it is for |
+|---|---|---|
+| `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | GitHub creates them for your OAuth app, and you paste them in. The ID is public, the secret is not | Prove to GitHub that a sign-in request comes from your site |
+| `SESSION_SECRET` | `npm run setup`: 32 random bytes | Signs the sign-in cookie, so nobody can forge one. The server keeps no list of sessions |
+| `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` | `npm run setup`: a P-256 key pair | Sign notifications, so push services accept them only from your site. The public key is sent to your browsers |
+| `VAPID_CONTACT` | Optional, you write it | A `mailto:` or `https:` address for push services to contact you. Without it, Ferry gives your site's address |
+
+`npm run setup` makes its keys on your computer with Node's cryptographic random generator. It never overwrites an existing file, and `.dev.vars` and `.prod.vars` get different keys, so a leaked test key doesn't affect the live site.
+
+The client ID and the public VAPID key aren't secret. They are kept with the rest so that there is one file to upload.
+
+**If one leaks,** [change it](#change-a-secret):
+
+- `GITHUB_CLIENT_SECRET`: someone could pose as your OAuth app to GitHub. Generate a new one on the OAuth app's page, upload it, then delete the old one there.
+- `SESSION_SECRET`: someone could forge a sign-in as you. They still couldn't read your file names without the pairing key.
+- `VAPID_PRIVATE_KEY`: someone who also has a device's push address could send it notifications as Ferry.
+
+The pairing key that encrypts file names isn't in this list. Your devices make it and share it through the QR code, and the server never receives it.
+
+### Where they are stored
+
+| Place | Used by | Notes |
+|---|---|---|
+| Cloudflare Worker secrets | The live site | Encrypted. You can replace a value but not read it back. `npm run deploy` leaves them as they are |
+| `.prod.vars` | `npm run secrets` only | Plain text, readable only by your user account, ignored by Git. Not needed after the upload |
+| `.dev.vars` | `npm run dev` only | Plain text, readable only by your user account, ignored by Git. Keep it if you develop Ferry |
+
+**Why Cloudflare Worker secrets?** The Worker is the only thing that needs these values, so they are kept where it runs, and out of the code and the Git history.
+
+- **GitHub Actions secrets** are for workflows that run on GitHub. Ferry's workflow only runs tests, which need no keys, and Cloudflare does the [automatic deploys](#automatic-deploys).
+- **Cloudflare Secrets Store** is for sharing secrets between several Workers. Ferry is only one.
+
+**Why delete `.prod.vars`?** It is an unencrypted copy that any program running under your account can read. Save it in a password manager first: neither Cloudflare nor GitHub shows a secret again.
+
+### Change a secret
+
+These work without `.prod.vars`. Wrangler creates and immediately deploys a new Worker version containing the updated secret. You don't need to run `npm run deploy` separately.
+
+```sh
+# Asks for the new value
+npx wrangler secret put GITHUB_CLIENT_SECRET
+
+# Makes a new random value and signs every device out
+openssl rand -base64 32 | npx wrangler secret put SESSION_SECRET
+
+# Lists the names, never the values
+npx wrangler secret list
+```
+
+If you change a secret this way, update your password manager copy too. The `SESSION_SECRET` command never shows its value, so remove the old one from your copy. If you need to upload that copy later, add a new random value first. The two `VAPID` keys only work as a pair, so change them together. Each device then needs to open Ferry once before it gets notifications again.
+
+**Careful with `npm run secrets`:** it replaces every live secret listed in `.prod.vars`. If you deleted the file, `npm run setup` makes one with new keys and empty GitHub lines. Uploading that as it is breaks sign-in and signs every device out. Restore your saved copy instead.
+
+## Development
+
+```sh
+npm run dev        # http://localhost:8787
+npm run lint       # check code style and common mistakes with Biome
+npm run lint:fix   # the same, and fix what can be fixed
+npm run check      # lint, then every test
+```
+
+To sign in on localhost you need a second GitHub OAuth app with the callback `http://localhost:8787/auth/callback`. Put its keys in `.dev.vars`.
+
+[Biome](https://biomejs.dev) is set up in `biome.json`. It lints and formats the JavaScript, CSS, HTML and JSON, and skips `public/vendor`.
+
+## Tests
+
+```sh
+npx playwright install chromium   # once
+npm test                          # everything
+npm run test:unit                 # unit and server tests, a few seconds
+npm run test:e2e                  # browser tests, about a minute
+```
+
+| Folder | What it covers |
+|---|---|
+| `test/unit` | The rules for offers, shares and expiry, encryption, sessions, storage for each account |
+| `test/server` | The real Worker and Durable Object: access rules, accounts kept apart, pairing, limits, push |
+| `test/e2e` | Separate browsers as separate devices: accounts, the share menu, a large file that is cut off and resumes, notifications, blocked networks |
+
+GitHub and the push service are replaced by stand-ins, so the tests need no keys. GitHub Actions runs everything on each pull request and on `main`.
+
+Options for the browser tests:
+
+- `CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"` uses an installed browser.
+- `SIZE_MB=1000` sends a 1 GB file. The default is 300 MB.
+- `SHOTS=folder` saves screenshots in a folder that exists. `VERBOSE=1` prints the browsers' messages.
+
+The tests can't stand in for real Wi-Fi, a real hotspot or a real Android share menu. Try each of those once on your own devices.
+
+## Project structure
+
+| File | What it does |
+|---|---|
+| `src/worker.js`, `src/session.js` | Sign-in and routing |
+| `src/hub.js` | Durable Object: device list, and messages between devices |
+| `src/push.js` | Web Push |
+| `src/limits.js` | Limits on how much a device can send |
+| `src/constants.js` | Values only the server needs |
+| `public/constants.js` | Limits, timings and codes shared by the page, the service worker and the server |
+| `public/utils.js` | Small helpers shared by all of them |
+| `public/app.js` | The interface, and what happens when you send and receive |
+| `public/queue.js` | The rules for what is on offer, to whom and for how long |
+| `public/store.js` | Storage in the browser, separate for each account |
+| `public/crypto.js` | Pairing codes and encryption |
+| `public/hub.js` | The page's connection to the hub |
+| `public/transfer.js`, `public/disk.js` | Direct transfer, resuming, writing to disk |
+| `public/sw.js` | Share menu, notifications, offline shell |
+| `scripts/setup.mjs` | Creates the keys |
+| `.github/workflows/test.yml` | Runs the lint and tests on GitHub |
+| `test/helpers` | Test server, browsers and push receiver |
+
+## Credits and license
+
+Ferry is in the public domain. See [LICENSE](LICENSE).
+
+`public/vendor` holds two works with their own licenses: [QR Code Generator](https://github.com/kazuhikoarase/qrcode-generator) by Kazuhiko Arase (MIT) and the [Overpass](https://github.com/RedHatOfficial/Overpass) typeface (SIL Open Font License).

@@ -1,0 +1,16 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "ferry",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-12-01",
+  "assets": { "directory": "./public", "binding": "ASSETS" },
+  "durable_objects": { "bindings": [{ "name": "HUB", "class_name": "Hub" }] },
+  // SQLite-backed Durable Objects are the kind included in the Workers Free plan.
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Hub"] }],
+  "vars": {
+    // Numeric IDs of the GitHub accounts that may sign in, separated by commas. Each one gets a separate set of
+    // devices. A username can be changed and then taken by someone else, an ID can't. 3479248 is costinEEST.
+    "ALLOWED_GITHUB_IDS": "3479248"
+  },
+  "observability": { "enabled": false }
+}
