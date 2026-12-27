@@ -145,7 +145,7 @@ test('files from version 1.0 go only to the account that proves and confirms the
   await laptop.page.locator('#arrivals .name', { hasText: 'old-offer.txt' }).waitFor();
   assert.match(asked[0], /belong to costinEEST/);
   assert.deepEqual(await old.page.locator('#sent .name').allTextContents(), ['old-offer.txt']);
-  await old.page.getByText('Shared to Ferry, not sent yet: old-share.txt').waitFor();
+  await old.page.getByText('Not sent yet: old-share.txt').waitFor();
   assert.equal((await identity(old.page)).device, 'legacy-device-1');
   await old.close();
 

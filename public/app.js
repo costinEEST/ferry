@@ -23,7 +23,10 @@ let db, folder; // private storage of the signed-in account
 let legacy = null; // files and pairing from version 1.0 that no account has claimed
 let shares = []; // files from the share menu that wait for the user's go-ahead
 let sharing = null; // the batch that is being sent right now, without asking
-let target = 'all';
+const EVERYONE = { id: null, name: 'all devices' };
+let target = EVERYONE; // where new files go: everyone, one device { id, name }, or null when the user has to choose again
+let lostTarget = ''; // name of the chosen device that was removed
+let unstored = []; // files that wait for a destination and didn't fit in storage
 let outbox = []; // files we offer: { id, name, size, type, at, to: null | [ids], got: [ids], file, unsaved, share }
 const giving = new Map(); // `${item}:${peer}` -> bytes confirmed
 const inbox = new Map(); // `${peer}:${item}` -> { id, peer, from, item, state, have, storeAs, at, problem }
@@ -329,25 +332,48 @@ async function sweep() {
 const targetsOf = (item) => item.to ?? hub.others.map((d) => d.id);
 const isGiving = (item, peer) => giving.has(`${item.id}:${peer}`);
 
-/** Offer files to the chosen devices. Returns the new items, which can be fewer than asked for when the list is full. */
+const canReach = (to) => !!to && (to.id === null || !!hub.device(to.id));
+const askWhere = (to, count) =>
+  toast(`${to ? `${to.name} was removed, so nothing was sent. ` : ''}Choose where to send ${countFiles(count)}.`);
+
+/** Files the user picked, dropped or pasted. They go where the user had chosen at that moment, or nowhere. */
 async function sendFiles(files) {
+  const to = target;
   files = [...files];
-  if (!files.length) return [];
+  if (!files.length) return;
   await sweep();
+  if (canReach(to)) await offer(files, to);
+  else await hold(files, to);
+}
+
+/** The chosen device is gone. Keep the files with the shares that wait, until the user picks another device. */
+async function hold(files, to) {
+  const batch = crypto.randomUUID();
+  for (const [n, file] of files.entries()) {
+    const share = { id: crypto.randomUUID(), batch, n, account: account.id, file, at: Date.now() };
+    await deviceDb.put('shared', share).catch(() => unstored.push(share));
+  }
+  await loadShares();
+  render();
+  askWhere(to, files.length);
+}
+
+/** Put files on offer. Check the destination right before: nothing here waits until the files are on the list.
+    Returns the new items, which can be fewer than asked for when the list is full. */
+async function offer(files, to) {
   const { accepted, refused } = takeWhatFits(files, outbox.length);
   if (refused.length) {
     const limit = `Ferry can hold ${MAX_ITEMS} files at a time. Remove some, or zip them together.`;
     toast(accepted.length ? `Only ${countFiles(accepted.length)} of ${files.length} added. ${limit}` : limit);
   }
   if (!accepted.length) return [];
-  const to = target !== 'all' && hub.device(target) ? [target] : null;
   const items = accepted.map((file) => ({
     id: crypto.randomUUID(),
     name: file.name.slice(0, MAX_FILE_NAME),
     size: file.size,
     type: file.type,
     at: Date.now(),
-    to,
+    to: to.id && [to.id],
     got: [],
     file,
   }));
@@ -381,20 +407,33 @@ async function sendFiles(files) {
 
 /* Files from the share menu wait on this device until they are in the outbox. */
 async function loadShares() {
-  const all = (await deviceDb.all('shared')).sort(inShareOrder);
-  for (const share of all) if (!isFresh(share)) await deviceDb.remove('shared', share.id);
+  const all = [...(await deviceDb.all('shared')), ...unstored].sort(inShareOrder);
+  for (const share of all) if (!isFresh(share)) await dropShare(share.id);
   const taken = (share) => (sharing && share.batch === sharing) || outbox.some((item) => item.share === share.id);
   shares = sharesToConfirm(all, account.id, { except: taken });
   renderShares();
 }
 
-async function sendShares(list) {
-  const items = await sendFiles(list.map((s) => s.file));
+async function dropShare(id) {
+  unstored = unstored.filter((share) => share.id !== id);
+  await deviceDb.remove('shared', id);
+}
+
+async function sendShares(list, to) {
+  await sweep();
+  if (!canReach(to)) {
+    render();
+    return askWhere(to, list.length);
+  }
+  const items = await offer(
+    list.map((s) => s.file),
+    to,
+  );
   // Items come back in the order given, so the first ones are those that were accepted.
   for (const [i, item] of items.entries()) {
     if (item.unsaved)
       item.share = list[i].id; // no room for a second copy, so the first one has to stay
-    else await deviceDb.remove('shared', list[i].id);
+    else await dropShare(list[i].id);
   }
 }
 
@@ -404,7 +443,7 @@ async function sendSharedNow() {
   const batch = (await deviceDb.all('shared'))
     .sort(inShareOrder)
     .filter((s) => s.batch === sharing && s.account === account.id);
-  await sendShares(batch);
+  await sendShares(batch, EVERYONE);
   sharing = null;
   await loadShares(); // whatever didn't fit now waits in plain sight
 }
@@ -414,20 +453,24 @@ function renderShares() {
   if (!shares.length) return;
   const names = shares.slice(0, 3).map((s) => cleanFileName(s.file.name));
   if (shares.length > 3) names.push(`${shares.length - 3} more`);
-  $('shares-text').textContent = `Shared to Ferry, not sent yet: ${listNames(names)}`;
-  $('send-shares').textContent = `Send to ${(target !== 'all' && nameOf(target)) || 'all devices'}`;
+  $('shares-text').textContent = `Not sent yet: ${listNames(names)}`;
+  $('send-shares').textContent = target ? `Send to ${target.name}` : 'Choose where to send';
+  $('send-shares').disabled = sendingShares || !target;
 }
+let sendingShares = false;
 $('send-shares').onclick = async () => {
-  $('send-shares').disabled = true;
+  const [list, to] = [shares, target];
+  sendingShares = true;
+  renderShares();
   try {
-    await sendShares(shares);
-    await loadShares();
+    await sendShares(list, to);
   } finally {
-    $('send-shares').disabled = false;
+    sendingShares = false;
+    await loadShares();
   }
 };
 $('drop-shares').onclick = async () => {
-  for (const share of shares) await deviceDb.remove('shared', share.id);
+  for (const share of shares) await dropShare(share.id);
   await loadShares();
 };
 
@@ -486,7 +529,7 @@ async function removeSent(item) {
 }
 async function dropCopies(item) {
   await db.remove('outbox', item.id);
-  if (item.share) await deviceDb.remove('shared', item.share);
+  if (item.share) await dropShare(item.share);
 }
 
 /* ---------- receiving ---------- */
@@ -694,26 +737,33 @@ function render() {
         : 'No other devices yet';
 
   /* targets */
-  if (target !== 'all' && !hub.device(target)) target = 'all';
+  // Never widen the choice to everyone because the chosen device was removed. Ask instead.
+  if (target?.id) {
+    const chosen = hub.device(target.id);
+    if (!chosen) lostTarget = target.name;
+    target = chosen ? { id: chosen.id, name: chosen.name } : null;
+  }
+  $('target-lost').hidden = !!target;
+  const lostText = target ? '' : `${lostTarget} was removed. Choose where to send.`;
+  if ($('target-lost').textContent !== lostText) $('target-lost').textContent = lostText;
   const focused = document.activeElement?.name === 'target' ? document.activeElement.value : null;
-  $('targets').hidden = !others.length;
+  $('targets').hidden = !others.length && !!target;
   $('target-list').replaceChildren(
-    ...[{ id: 'all', name: 'All devices' }, ...others].map((d) =>
+    ...[{ ...EVERYONE, name: 'All devices' }, ...others].map((d) =>
       h(
         'label',
         { class: 'target' },
         h('input', {
           type: 'radio',
           name: 'target',
-          value: d.id,
-          checked: d.id === target,
+          value: d.id ?? 'all',
+          checked: d.id === target?.id,
           onchange: () => {
-            target = d.id;
+            target = d.id ? { id: d.id, name: d.name } : EVERYONE;
             render();
           },
         }),
-        d.id !== 'all' &&
-          h('span', { class: `lamp${d.online ? ' on' : ''}`, title: d.online ? 'Open now' : 'Not open' }),
+        d.id && h('span', { class: `lamp${d.online ? ' on' : ''}`, title: d.online ? 'Open now' : 'Not open' }),
         d.name,
       ),
     ),
@@ -854,7 +904,7 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden && hub) sweep().then(render);
 });
 addEventListener('beforeunload', (event) => {
-  if (giving.size || [...inbox.values()].some((e) => e.state === 'moving')) event.preventDefault();
+  if (giving.size || unstored.length || [...inbox.values()].some((e) => e.state === 'moving')) event.preventDefault();
 });
 
 /* ---------- devices dialog ---------- */

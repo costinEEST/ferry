@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { PHONE, pairingCode, ready, share, signIn, signOut, startBrowsers } from '../helpers/browser.mjs';
-import { FRIEND, OWNER, startServer } from '../helpers/server.mjs';
+import { connect, FRIEND, OWNER, startServer } from '../helpers/server.mjs';
 
 let server;
 let browsers;
@@ -29,7 +29,7 @@ before(async () => {
   await ready(phone.page);
 });
 after(async () => {
-  await browsers?.stop(passed < 7);
+  await browsers?.stop(passed < 8);
   await server?.stop();
 });
 
@@ -37,6 +37,10 @@ const arrivals = () => laptop.page.locator('#arrivals .name').allTextContents();
 const arrived = (name) => laptop.page.locator('#arrivals .name', { hasText: name }).waitFor();
 const waiting = (page) => page.locator('#shares-text');
 const staged = () => phone.page.evaluate(async () => (await (await ferry()).deviceDb.all('shared')).length);
+const emptyList = async (page) => {
+  for (const name of await page.locator('#sent .name').allTextContents())
+    await page.getByRole('button', { name: `Remove ${name}`, exact: true }).click();
+};
 const files = (n, prefix) =>
   Array.from({ length: n }, (_, i) => ({
     name: `${prefix}${i}.txt`,
@@ -123,11 +127,69 @@ test('a share that does not fit in a full list is kept, not lost', async () => {
   passed++;
 });
 
+test('files for a device that is removed wait for a new choice, and never go to everyone', async () => {
+  const { page } = phone;
+  await emptyList(page);
+  const keyId = await page.evaluate(async () => (await (await ferry()).db.get('kv', 'keys')).id);
+  /** A tablet that is chosen on the phone. */
+  const chooseTablet = async () => {
+    const tablet = await connect(base, OWNER);
+    tablet.send({ type: 'hello', id: 'tablet-0001', name: 'Tablet', kind: 'mobile', keyId });
+    await page.locator('.target', { hasText: 'Tablet' }).click();
+    return tablet;
+  };
+  const removeTablet = async () => {
+    await page.getByRole('button', { name: 'Devices', exact: true }).click();
+    page.once('dialog', (d) => d.accept());
+    await page.getByRole('button', { name: 'Remove Tablet' }).click();
+    await page.getByRole('button', { name: 'Close' }).click();
+    await page.getByText('Tablet was removed. Choose where to send.').waitFor();
+  };
+  const send = page.locator('#send-shares');
+
+  // Removed while the files are on their way to the list: hold up the database until the tablet is gone.
+  await chooseTablet();
+  await page.evaluate(async () => {
+    const { deviceDb } = await ferry();
+    const real = deviceDb.all;
+    const gate = new Promise((resolve) => {
+      globalThis.release = resolve;
+    });
+    deviceDb.all = async (...args) => {
+      await gate;
+      deviceDb.all = real;
+      return real(...args);
+    };
+  });
+  await page.setInputFiles('#picker', files(1, 'tablet-only'));
+  await removeTablet();
+  await page.evaluate(() => globalThis.release());
+  await waiting(page).filter({ hasText: 'tablet-only0.txt' }).waitFor();
+
+  // Picked after it was removed.
+  assert.equal(await page.locator('#target-list input:checked').count(), 0);
+  await page.setInputFiles('#picker', files(1, 'later'));
+  await waiting(page).filter({ hasText: 'tablet-only0.txt and later0.txt' }).waitFor();
+  assert.ok(await send.isDisabled(), 'the user has to choose');
+  await page.waitForTimeout(500);
+  assert.deepEqual(
+    (await arrivals()).filter((name) => /tablet-only|later/.test(name)),
+    [],
+  );
+
+  await page.locator('.target', { hasText: 'All devices' }).click();
+  await send.click();
+  await arrived('tablet-only0.txt');
+  await arrived('later0.txt');
+  await page.locator('#shares').waitFor({ state: 'hidden' });
+  assert.equal(await staged(), 0);
+  passed++;
+});
+
 test('a full list of long names in another script arrives whole, without losing the connection', async () => {
   const connections = [];
   for (const { page } of [laptop, phone]) page.on('websocket', () => connections.push(page.url()));
-  while (await laptop.page.locator('#sent li').count())
-    await laptop.page.locator('#sent li button', { hasText: 'Remove' }).first().click();
+  await emptyList(laptop.page);
   const names = Array.from({ length: 100 }, (_, i) => `${'船'.repeat(190)}${i}.txt`);
   const offered = phone.page.locator('#arrivals .name', { hasText: '船' });
   await laptop.page.setInputFiles(
@@ -142,9 +204,7 @@ test('a full list of long names in another script arrives whole, without losing 
   await laptop.page.getByRole('button', { name: `Remove ${names[0]}`, exact: true }).click();
   await phone.page.locator('#arrivals .name', { hasText: names[0] }).waitFor({ state: 'detached' });
   assert.equal(await offered.count(), 99);
-  await laptop.page.evaluate(async () => {
-    for (const b of document.querySelectorAll('#sent button')) if (b.textContent === 'Remove') b.click();
-  });
+  await emptyList(laptop.page);
   passed++;
 });
 
