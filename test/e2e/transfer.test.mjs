@@ -35,14 +35,14 @@ test('files cross between a laptop and a phone', async (t) => {
   const laptop = await browsers.device('laptop');
   await laptop.page.goto(base);
   await shot(laptop.page, 'welcome');
-  outside.github = { id: 99, login: 'someone-else' };
+  outside.github = { id: 99, login: OWNER.login };
   await signIn(laptop.page);
   await laptop.page.getByText('not on the list').waitFor();
-  outside.github = { ...OWNER, login: 'CostinEEST' };
+  outside.github = { ...OWNER, login: 'renamed' };
   await signIn(laptop.page);
   await ready(laptop.page);
   await shot(laptop.page, 'laptop-empty');
-  step('only the allowed GitHub account gets in, in any letter case');
+  step('only the allowed GitHub account gets in, whatever its name');
 
   /* ---- pairing ---- */
   await laptop.page.getByRole('button', { name: 'Devices', exact: true }).click();

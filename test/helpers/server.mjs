@@ -8,6 +8,8 @@ import { signSession } from '../../src/session.js';
 const SECRET = 'test-session-secret';
 export const OWNER = { id: 42, login: 'costinEEST' };
 export const FRIEND = { id: 77, login: 'friend' };
+/** Tests that need an account of their own take one of these. */
+const SPARE = [500, 1000].flatMap((from) => Array.from({ length: 50 }, (_, i) => from + i));
 
 export async function startServer() {
   const { privateKey } = await webcrypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign']);
@@ -28,7 +30,7 @@ export async function startServer() {
       GITHUB_CLIENT_ID: text('test-client'),
       GITHUB_CLIENT_SECRET: text('test-secret'),
       SESSION_SECRET: text(SECRET),
-      ALLOWED_GITHUB_LOGINS: text(`${OWNER.login}, ${FRIEND.login}`),
+      ALLOWED_GITHUB_IDS: text([OWNER.id, FRIEND.id, ...SPARE].join(', ')),
       VAPID_PUBLIC_KEY: text(vapidPublic),
       VAPID_PRIVATE_KEY: text(jwk.d),
     },

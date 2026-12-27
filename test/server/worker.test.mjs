@@ -24,7 +24,7 @@ async function join(user, id, keyId = KEY) {
   device.send({ type: 'hello', id, keyId, name: id, kind: 'mobile' });
   return device;
 }
-/** The allow-list is by name and hubs are by ID, so a new ID gives a test an empty hub. */
+/** Hubs are by ID, so a new ID gives a test an empty hub. */
 const freshUser = () => ({ id: nextId++, login: OWNER.login });
 const ids = (m) => m.devices?.map((d) => d.id);
 
@@ -36,7 +36,13 @@ test('signed-out, forged, expired and cross-site requests are refused', async ()
   const forged = `__Host-ferry-session-x=${body}.${randomBytes(32).toString('base64url')}`;
   assert.equal((await get('/api/me', { Cookie: forged })).status, 401);
   assert.equal((await get('/api/me', { Cookie: await cookieFor(OWNER, -1) })).status, 401);
-  assert.equal((await get('/api/me', { Cookie: await cookieFor({ id: 5, login: 'stranger' }) })).status, 401);
+  assert.equal(
+    (await get('/api/me', { Cookie: await cookieFor({ id: 5, login: OWNER.login }) })).status,
+    401,
+    'a name that is reused',
+  );
+  assert.equal((await get('/api/me', { Cookie: await cookieFor({ id: '', login: OWNER.login }) })).status, 401);
+  assert.equal((await get('/api/me', { Cookie: await cookieFor({ ...OWNER, login: 'renamed' }) })).status, 200);
 });
 
 test('the page learns which account is signed in, and nothing is cached', async () => {

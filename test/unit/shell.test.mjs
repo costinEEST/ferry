@@ -13,7 +13,7 @@ test('every script the page needs is saved for offline use', () => {
 });
 
 test('the site is set up for costinEEST, and Android can share any file to it', () => {
-  assert.match(read('wrangler.jsonc'), /"ALLOWED_GITHUB_LOGINS": "costinEEST"/);
+  assert.match(read('wrangler.jsonc'), /"ALLOWED_GITHUB_IDS": "3479248"/);
   const { share_target: target } = JSON.parse(read('public/manifest.webmanifest'));
   assert.deepEqual([target.action, target.method, target.enctype], ['/share', 'POST', 'multipart/form-data']);
   assert.deepEqual(target.params.files, [{ name: 'files', accept: ['*/*'] }]);

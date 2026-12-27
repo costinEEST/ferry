@@ -67,7 +67,7 @@ Send files straight from one of your devices to another. Drop a file on the page
 
    They are now stored in Cloudflare. Save a copy of `.prod.vars` in a password manager, then delete the file.
 
-5. **Open your address and sign in.** Only the accounts in `ALLOWED_GITHUB_LOGINS` can. See [Configuration](#configuration) to change them.
+5. **Open your address and sign in.** Only the accounts in `ALLOWED_GITHUB_IDS` can. See [Configuration](#configuration) to change them.
 
 To update later, pull the new code and run `npm install` and `npm run deploy` again, or set up [automatic deploys](#automatic-deploys).
 
@@ -191,7 +191,7 @@ sequenceDiagram
 | Ferry isn't in the share menu | Install it from Chrome's menu, open it once, and wait a minute. |
 | "This list is too long for the older version of Ferry" | The other device still has a page open from before an update. Reload Ferry there. |
 | No notifications | Open **Devices** and check that they are on. Then check the browser's and Android's settings for Ferry. |
-| "That GitHub account is not on the list" | Add it to `ALLOWED_GITHUB_LOGINS` and deploy again. |
+| "That GitHub account is not on the list" | Add its ID to `ALLOWED_GITHUB_IDS` and deploy again. See [Configuration](#configuration). |
 | "This site has no GitHub keys yet" | Fill in `.prod.vars` and run `npm run secrets`. If you deleted that file, see [Secrets](#secrets). |
 | "Your sign-in changed" | Someone signed in or out in another tab, or your sign-in ended. Reload to continue. |
 | "Pair this device" | Scan the QR code from a paired device. If you have none left, choose **Start again with a new code**. |
@@ -215,7 +215,9 @@ sequenceDiagram
 
 | Setting | What it does |
 |---|---|
-| `ALLOWED_GITHUB_LOGINS` | GitHub usernames that may sign in, separated by commas. Set to `costinEEST`. Each account gets its own set of devices. Run `npm run deploy` after a change. |
+| `ALLOWED_GITHUB_IDS` | Numeric IDs of the GitHub accounts that may sign in, separated by commas. Set to `3479248`, which is `costinEEST`. Each account gets its own set of devices. If the list is empty, nobody can sign in. Run `npm run deploy` after a change. |
+
+Find the ID of an account with `gh api users/NAME --jq .id`, or open `https://api.github.com/users/NAME` and look for `"id"`. Ferry uses IDs because a username can be changed and then taken by someone else.
 
 Limits and timings, such as the 24 hours and the 100 files, are in `public/constants.js`.
 

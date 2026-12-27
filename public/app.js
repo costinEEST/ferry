@@ -188,7 +188,7 @@ async function start() {
     $('login-error').textContent =
       {
         'not-allowed':
-          'That GitHub account is not on the list for this site. Add it to ALLOWED_GITHUB_LOGINS in wrangler.jsonc.',
+          'That GitHub account is not on the list for this site. Add its ID to ALLOWED_GITHUB_IDS in wrangler.jsonc.',
         setup: 'This site has no GitHub keys yet. Follow the setup steps in the README.',
       }[error] || 'GitHub sign-in did not finish. Try again.';
   }

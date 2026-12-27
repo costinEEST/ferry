@@ -98,7 +98,7 @@ async function callback(request, url, env) {
   });
   if (!userResponse.ok) return fail('login');
   const user = await userResponse.json();
-  if (!isAllowed(user.login, env)) return fail('not-allowed');
+  if (!isAllowed(user.id, env)) return fail('not-allowed');
 
   const session = await signSession(env.SESSION_SECRET, { id: user.id, login: user.login }, SESSION_SECONDS);
   const headers = new Headers([['Location', '/'], ...clearSessions(cookies)]);
@@ -110,15 +110,13 @@ async function callback(request, url, env) {
 async function currentUser(request, env) {
   if (!env.SESSION_SECRET) return null;
   const user = await currentSession(env.SESSION_SECRET, readCookies(request));
-  return user && isAllowed(user.login, env) ? user : null;
+  return user && isAllowed(user.id, env) ? user : null;
 }
 
-function isAllowed(login, env) {
-  const allowed = (env.ALLOWED_GITHUB_LOGINS || '')
-    .split(',')
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean);
-  return typeof login === 'string' && allowed.includes(login.toLowerCase());
+/** By ID and never by name: a username can be given up and taken by someone else. */
+function isAllowed(id, env) {
+  const allowed = (env.ALLOWED_GITHUB_IDS || '').split(',').map((s) => s.trim());
+  return Number.isSafeInteger(id) && allowed.includes(String(id));
 }
 
 /** Browsers hide the status of a refused WebSocket, so accept it and say why. */
