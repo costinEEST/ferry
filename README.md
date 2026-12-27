@@ -69,7 +69,7 @@ Send files straight from one of your devices to another. Drop a file on the page
 
 5. **Open your address and sign in.** Only the accounts in `ALLOWED_GITHUB_IDS` can. See [Configuration](#configuration) to change them.
 
-To update later, pull the new code and run `npm install` and `npm run deploy` again, or set up [automatic deploys](#automatic-deploys).
+To update later, pull the new code and run `npm install` and `npm run deploy` again, or set up [automatic deploys](#automatic-deploys). Then reload Ferry on every device. After updating from version 1.1 or older, you also have to sign in again.
 
 ## Automatic deploys
 
@@ -219,7 +219,7 @@ sequenceDiagram
 
 Find the ID of an account with `gh api users/NAME --jq .id`, or open `https://api.github.com/users/NAME` and look for `"id"`. Ferry uses IDs because a username can be changed and then taken by someone else.
 
-Limits and timings, such as the 24 hours and the 100 files, are in `public/constants.js`.
+Limits and timings, such as the 24 hours and the 100 files, are in `public/constants.js`. How fast a device may send messages and notifications is in `src/constants.js`: a device that goes far over it is disconnected and connects again after a pause.
 
 ## Secrets
 
@@ -323,6 +323,7 @@ The tests can't stand in for real Wi-Fi, a real hotspot or a real Android share 
 | `src/worker.js`, `src/session.js` | Sign-in and routing |
 | `src/hub.js` | Durable Object: device list, and messages between devices |
 | `src/push.js` | Web Push |
+| `src/limits.js` | Limits on how much a device can send |
 | `src/constants.js` | Values only the server needs |
 | `public/constants.js` | Limits, timings and codes shared by the page, the service worker and the server |
 | `public/utils.js` | Small helpers shared by all of them |

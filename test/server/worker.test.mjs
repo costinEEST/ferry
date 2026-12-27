@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { randomBytes, webcrypto } from 'node:crypto';
 import { after, before, test } from 'node:test';
 import { CLOSE, MAX_DEVICES } from '../../public/constants.js';
+import { MESSAGE_LIMIT, NOTIFY_LIMIT, TOO_FAST } from '../../src/constants.js';
 import { pushReceiver } from '../helpers/push.mjs';
 import { connect, cookieFor, FRIEND, OWNER, startServer } from '../helpers/server.mjs';
 
@@ -285,4 +286,47 @@ test('push reaches the push service sealed and signed, and a dead address is for
   Object.assign(server.outside, { pushStatus: 410, pushHeaders: {} });
   sender.send({ type: 'notify', messages: [{ to: 'device-b', sealed: 'again' }] });
   await sender.next(hasPush(false));
+});
+
+test('a device that sends far too much is cut off, also after it connects again, and others are not', async () => {
+  const user = freshUser();
+  const calm = await join(user, 'calm-device');
+  const busy = await join(user, 'busy-device');
+  await calm.next((m) => ids(m)?.length === 2);
+  const flood = (device) => {
+    for (let i = 0; i < MESSAGE_LIMIT.burst * 1.5; i++) device.send({ type: 'signal', to: 'nobody', sealed: 'x' });
+  };
+  flood(busy);
+  assert.equal(await busy.closed, TOO_FAST);
+  assert.ok(!Object.values(CLOSE).includes(TOO_FAST), 'the page connects again');
+  await calm.next((m) => m.devices?.some((d) => d.id === 'busy-device' && !d.online));
+
+  const again = await connect(base, user);
+  again.send({ type: 'hello', id: 'busy-device', keyId: KEY, name: 'busy', kind: 'mobile' });
+  for (let i = 0; i < MESSAGE_LIMIT.burst / 2; i++) again.send({ type: 'signal', to: 'nobody', sealed: 'x' });
+  assert.equal(await again.closed, TOO_FAST, 'half a burst is too much now');
+
+  calm.send({ type: 'rename', name: 'still here' });
+  await calm.next((m) => m.devices?.some((d) => d.name === 'still here'));
+});
+
+test('too many notifications are dropped, and the device stays connected', async () => {
+  const user = freshUser();
+  const { pushes } = server.outside;
+  Object.assign(server.outside, { pushStatus: 201, pushHeaders: {} });
+  const sender = await join(user, 'device-a');
+  const receiver = await join(user, 'device-b');
+  receiver.send({
+    type: 'push',
+    subscription: { endpoint: 'https://fcm.googleapis.com/fcm/send/x', keys: pushReceiver().keys },
+  });
+  await sender.next((m) => m.devices?.some((d) => d.id === 'device-b' && d.push));
+  const before = pushes.length;
+  for (let i = 0; i < NOTIFY_LIMIT.burst + 20; i++)
+    sender.send({ type: 'notify', messages: [{ to: 'device-b', sealed: 'x' }] });
+  sender.send({ type: 'rename', name: 'done' });
+  await sender.next((m) => m.devices?.some((d) => d.name === 'done'));
+  await new Promise((r) => setTimeout(r, 500));
+  const sent = pushes.length - before;
+  assert.ok(sent >= NOTIFY_LIMIT.burst && sent <= NOTIFY_LIMIT.burst + 2, `${sent} sent`);
 });

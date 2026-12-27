@@ -8,6 +8,12 @@ export const SESSION_SECONDS = 90 * 24 * 3600;
 export const STATE_SECONDS = 600;
 
 export const MAX_SEALED_PUSH = 2500;
+/* Limits for each device. The first is far above normal use: a full list of long names goes to 19 other devices in
+   under 100 messages, and setting up a transfer takes about 20. */
+export const MESSAGE_LIMIT = { burst: 1000, perSecond: 50 };
+export const NOTIFY_LIMIT = { burst: 30, perSecond: 0.2 };
+/** The standard code for breaking a rule. The page connects again after a pause that gets longer each time. */
+export const TOO_FAST = 1008;
 /** How often a page from before an update may be made to reconnect. */
 export const NUDGE_EVERY = 10_000;
 /** Not one of the codes in CLOSE, so every version of the page connects again. */

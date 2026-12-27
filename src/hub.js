@@ -1,7 +1,16 @@
 import { DurableObject } from 'cloudflare:workers';
 import { CLOSE, MAX_DEVICES, MAX_MESSAGE } from '../public/constants.js';
 import { cleanDeviceName } from '../public/utils.js';
-import { MAX_SEALED_PUSH, NUDGE_EVERY, RECONNECT, STALE_AFTER } from './constants.js';
+import {
+  MAX_SEALED_PUSH,
+  MESSAGE_LIMIT,
+  NOTIFY_LIMIT,
+  NUDGE_EVERY,
+  RECONNECT,
+  STALE_AFTER,
+  TOO_FAST,
+} from './constants.js';
+import { take } from './limits.js';
 import { isPushEndpoint, sendPush } from './push.js';
 
 /**
@@ -10,6 +19,9 @@ import { isPushEndpoint, sendPush } from './push.js';
  * key that only the paired devices hold. It does see device names and who is online.
  */
 export class Hub extends DurableObject {
+  // In memory only: they start afresh after the object has slept, and it sleeps only when nothing happens.
+  messages = new Map();
+  notifications = new Map();
   nudged = new Map(); // device -> when we last made it reconnect
 
   constructor(ctx, env) {
@@ -40,6 +52,15 @@ export class Hub extends DurableObject {
       return;
     }
     const me = ws.deserializeAttachment();
+    if (me.closed) return;
+    // By device and not by connection, so that connecting again doesn't start a new count.
+    const sender = me.id ?? (m?.type === 'hello' && typeof m.id === 'string' ? m.id.slice(0, 64) : 'not paired');
+    if (!take(this.messages, sender, MESSAGE_LIMIT)) {
+      ws.serializeAttachment({ ...me, id: null, closed: true });
+      ws.close(TOO_FAST, 'Too many messages');
+      if (me.id) this.roster();
+      return;
+    }
 
     if (m?.type === 'hello') return this.hello(ws, me, m);
     if (m?.type === 'reset') return this.reset(ws);
@@ -51,7 +72,7 @@ export class Hub extends DurableObject {
         for (const peer of this.sockets(m.to)) send(peer, { type: 'signal', from: me.id, sealed: m.sealed });
         return;
       case 'notify':
-        if (!Array.isArray(m.messages)) return;
+        if (!Array.isArray(m.messages) || !take(this.notifications, me.id, NOTIFY_LIMIT)) return;
         await Promise.all(m.messages.slice(0, MAX_DEVICES).map(({ to, sealed } = {}) => this.push(me, to, sealed)));
         return;
       case 'push': {
