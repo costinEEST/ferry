@@ -586,6 +586,15 @@ test('a text on its way keeps its destination, also when the window is opened ag
   await page.locator('#text').fill('another text');
   assert.equal(await button.textContent(), 'Send to all devices');
   assert.ok(await button.isDisabled(), 'one at a time');
+  // The new draft survives closing and opening, as often as you like, also with the same words as the first text.
+  for (const draft of ['another text', 'for the tablet only', 'another text']) {
+    await page.locator('#text').fill(draft);
+    for (let i = 0; i < 2; i++) {
+      await page.locator('#close-text').click();
+      await open();
+      assert.equal(await page.locator('#text').inputValue(), draft);
+    }
+  }
   await page.evaluate(() => globalThis.goOn());
   assert.deepEqual(await destinations(page, 1), [[TABLET.id]]);
   await page.locator('#send-text:enabled').waitFor();

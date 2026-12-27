@@ -1515,6 +1515,7 @@ addEventListener('paste', (event) => {
 let textTo = null; // where the text goes: what the page showed when the window was opened, whatever happens behind it
 let textWindow = 0; // counts how often the window was opened, so that a text on its way knows if it's still the same
 let sendingText = false;
+let onItsWay = null; // the words being sent, while they are still in the text field
 /** The button names where the text really goes. When that device is gone, the user has to choose again. */
 function showTextTarget() {
   const canSendIt = canReach(textTo);
@@ -1530,7 +1531,9 @@ $('open-text').onclick = () => {
   $('text-error').textContent = '';
   textTo = target;
   textWindow++;
-  if (sendingText) $('text').value = ''; // the last one is on its way, so this is a new text
+  // Don't offer what is on its way for sending again. Only once: after that, what is there is a new draft.
+  if (onItsWay !== null && $('text').value === onItsWay) $('text').value = '';
+  onItsWay = null;
   showTextTarget();
   $('text-dialog').showModal();
 };
@@ -1569,6 +1572,7 @@ $('text-form').onsubmit = async (event) => {
     toast(`${canReach(to) ? problem : `${to.name} was removed.`} Your text waits under “Not sent yet”.`);
   };
   sendingText = true;
+  onItsWay = typed;
   showTextTarget();
   try {
     const refused = await sendThings([text], to, { giveBack: true });
@@ -1581,6 +1585,7 @@ $('text-form').onsubmit = async (event) => {
     await keepText('That could not be sent. Try again.');
   } finally {
     sendingText = false;
+    onItsWay = null;
     showTextTarget();
   }
 };
