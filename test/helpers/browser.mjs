@@ -29,7 +29,8 @@ export function startBrowsers(base) {
   /** Opening the same name again gives the same device back, with everything it had stored. */
   async function device(name, look = {}) {
     const context = await chromium.launchPersistentContext(join(dir, name), {
-      executablePath: process.env.CHROME,
+      // The full browser. Playwright's default when headless is a smaller one that can't show notifications.
+      ...(process.env.CHROME ? { executablePath: process.env.CHROME } : { channel: 'chromium' }),
       acceptDownloads: true,
       viewport: { width: 1200, height: 820 },
       env: { ...process.env, LC_ALL: 'C.UTF-8' },
