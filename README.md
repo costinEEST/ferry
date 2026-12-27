@@ -1,6 +1,6 @@
 # Ferry
 
-Send files straight from one of your devices to another. Drop a file on the page on your laptop and download it on your phone or tablet, or share a file from Android's share menu and download it on your laptop.
+Send files, text and links straight from one of your devices to another. Drop a file on the page on your laptop and download it on your phone or tablet, or share a file from Android's share menu and download it on your laptop.
 
 - **Nothing is uploaded.** Files go directly between your devices over Wi-Fi or a hotspot, using WebRTC. Cloudflare only introduces the devices to each other.
 - **Plain HTML, CSS and JavaScript.** There is no framework, no build step and no runtime dependency.
@@ -131,12 +131,26 @@ Installing is what puts Ferry in Android's share menu. It can take a minute to a
 
 **From the laptop:** drop files on the page, paste them, or click to choose them. Pick **All devices** or one device under **To**. The other device gets a notification. Open Ferry there and tap **Download**.
 
-**From the phone or tablet:** in any app, tap **Share** and choose **Ferry**. The file is offered to your other devices straight away.
+**Text and links.** Click **Send text or a link** and type, or press Ctrl+V (Cmd+V on a Mac) anywhere on the page. If you copied a file, the file is sent and not its name. The text shows up on your other devices by itself while they have Ferry open:
+
+- **Copy** puts the whole text on the clipboard, with its line breaks and spaces.
+- **Open** opens the link, when there is one. With several links, press the one you want in the text. Only `http` and `https` addresses become links.
+- **Save as .txt** makes a file of it.
+- **Clear** removes it from this device.
+
+**From the phone or tablet:** in any app, tap **Share** and choose **Ferry**. The file is offered to your other devices straight away. A link or text you share arrives as text, and a caption that comes with a photo arrives as a text next to it.
+
+**Where shares go.** Under **Devices > When you share from another app**, choose for each device:
+
+- **Send to all my devices**, as long as you don't change it.
+- **Ask me where to send.** Nothing is sent until you pick a device and press Send.
+- **Send to the device I chose last**, which is the last device you picked under **To**. If it was removed, Ferry asks.
 
 **When a share waits.** Ferry never drops a shared file without telling you. It keeps the file on the phone and shows **Not sent yet**, with a button to send it and one to discard it, when:
 
 - you were signed out when you shared it, so it asks where to send it once you sign in
 - your list was full, so only some of the files fitted
+- you chose **Ask me where to send**, or the device you chose last was removed
 
 **When a device is removed** while it is chosen under **To**, Ferry asks you to choose again and never sends to everyone instead. Files you add before you choose wait under **Not sent yet**.
 
@@ -162,8 +176,9 @@ sequenceDiagram
 2. **Finding each other.** Each GitHub account has its own Durable Object, the hub. Devices keep a WebSocket open to it. It knows the device names and who is online, and passes on messages it can't read.
 3. **Pairing.** The pairing code is a random 128-bit key that only your devices hold. File names and connection details are encrypted with it before they reach the hub.
 4. **Transfer.** The receiving device asks for a file and says how much of it it already has. The sender reads the file in pieces and never gets more than 8 MB ahead, so a 1 GB file doesn't fill the memory. The receiver writes each piece to the browser's private storage, then hands the finished file to your downloads.
-5. **Notifications.** The Worker sends a standard Web Push message. The file name in it is encrypted with your pairing key, so the push service can't read it.
-6. **Share menu.** Android gives the shared file to Ferry's service worker, which keeps it on the phone until the page has offered it. The file isn't uploaded.
+5. **Text.** A text travels like a small file called `Text.txt`, over the same direct connection. The other device fetches it by itself and shows it. The words never go through the hub.
+6. **Notifications.** The Worker sends a standard Web Push message. The file name in it is encrypted with your pairing key, so the push service can't read it. For a text it only says "Text from Laptop", never what is in it.
+7. **Share menu.** Android gives the shared file to Ferry's service worker, which keeps it on the phone until the page has offered it. The file isn't uploaded.
 
 **Accounts are kept apart.** Everything Ferry stores in a browser belongs to one GitHub account: files, pairing keys and device ID are in a separate database and folder for each. If someone else signs in on the same browser, they start empty, and a page left open for the first account disconnects.
 
@@ -175,7 +190,8 @@ sequenceDiagram
 - **There is no relay.** If the network keeps your devices apart, as guest Wi-Fi and some hotspots do, the transfer can't happen. Different networks sometimes work, but it isn't guaranteed.
 - **Both devices need internet access** to find each other, even though the file itself normally stays on your local network.
 - **Phones pause pages in the background.** Ferry keeps the screen on during a transfer. If you switch to another app, the transfer may stop and continue when you come back.
-- **The list holds 100 files at a time.** Zip folders before sending them.
+- **The list holds 100 files and texts at a time.** Zip folders before sending them.
+- **A text can be up to 100 kB**, about 100,000 letters. A longer one arrives as a file to download. So does any text on a device that still has a page open from before version 1.3.
 - **A received file takes its space twice** until you clear it or a day passes: once in Ferry and once in your downloads.
 - **One tab at a time** can send and receive on a device.
 - **Up to 20 devices** for each GitHub account.
@@ -304,7 +320,7 @@ npm run test:e2e                  # browser tests, about a minute
 |---|---|
 | `test/unit` | The rules for offers, shares and expiry, encryption, sessions, storage for each account |
 | `test/server` | The real Worker and Durable Object: access rules, accounts kept apart, pairing, limits, push |
-| `test/e2e` | Separate browsers as separate devices: accounts, the share menu, a large file that is cut off and resumes, notifications, blocked networks |
+| `test/e2e` | Separate browsers as separate devices: accounts, the share menu, text and links, a large file that is cut off and resumes, notifications, blocked networks |
 
 GitHub and the push service are replaced by stand-ins, so the tests need no keys. GitHub Actions runs everything on each pull request and on `main`.
 
@@ -329,6 +345,7 @@ The tests can't stand in for real Wi-Fi, a real hotspot or a real Android share 
 | `public/utils.js` | Small helpers shared by all of them |
 | `public/app.js` | The interface, and what happens when you send and receive |
 | `public/queue.js` | The rules for what is on offer, to whom and for how long |
+| `public/text.js` | The rules for texts, links, captions and the words of notifications |
 | `public/store.js` | Storage in the browser, separate for each account |
 | `public/crypto.js` | Pairing codes and encryption |
 | `public/hub.js` | The page's connection to the hub |

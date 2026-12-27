@@ -4,6 +4,7 @@ import {
   MAX_FILE_NAME,
   MAX_ITEMS,
   MAX_NOTIFIED_NAME,
+  MAX_TEXT,
   PROTOCOL,
   PUSH_LOCK,
   PUSH_LOCK_TIMEOUT,
@@ -33,8 +34,9 @@ import {
   unclaimedLegacy,
   waitingShares,
 } from './store.js';
+import { countThings, isText, labelOf, linksIn, newsOf, previewOf, textToSend } from './text.js';
 import { give, receive } from './transfer.js';
-import { cleanFileName, countFiles, formatSize, fromBase64Url, listNames, wait } from './utils.js';
+import { formatSize, fromBase64Url, listNames, wait } from './utils.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -47,10 +49,10 @@ const EVERYONE = { id: null, name: 'all devices' };
 let target = EVERYONE; // where new files go: everyone, one device { id, name }, or null when the user has to choose again
 let lostTarget = ''; // name of the chosen device that was removed
 let unstored = []; // files that wait for a destination and didn't fit in storage
-let outbox = []; // files we offer: { id, name, size, type, at, to: null | [ids], got: [ids], file, unsaved, share }
+let outbox = []; // what we offer: { id, name, size, type, at, to: null | [ids], got: [ids], file, kind, label, unsaved, share }
 const giving = new Map(); // `${item}:${peer}` -> bytes confirmed
 const uploads = new Set(); // an AbortController for each file being sent
-const inbox = new Map(); // `${peer}:${item}` -> { id, peer, from, item, state, have, storeAs, at, problem }
+const inbox = new Map(); // `${peer}:${item}` -> { id, peer, from, item, state, have, storeAs, at, problem, text, isOpen }
 const partLists = new Map(); // peer -> a list of offers that has not arrived in full
 const running = new Map(); // inbox id -> AbortController
 
@@ -139,8 +141,10 @@ function endSession() {
     'login',
     'toast',
     'status',
+    'share-to-last',
   ])
     $(id).replaceChildren();
+  $('text').value = '';
   $('qr').removeAttribute('src');
   $('code-panel').hidden = true;
   keepAwake(false);
@@ -256,7 +260,7 @@ async function welcome(markedBefore) {
   const waiting = (await waitingShares()).filter((s) => isFresh(s));
   $('waiting-shares').hidden = !waiting.length;
   $('waiting-shares').textContent =
-    `${countFiles(waiting.length)} shared to Ferry ${waiting.length === 1 ? 'is' : 'are'} waiting. Sign in to choose where to send ${waiting.length === 1 ? 'it' : 'them'}.`;
+    `${countThings(waiting)} shared to Ferry ${waiting.length === 1 ? 'is' : 'are'} waiting. Sign in to choose where to send ${waiting.length === 1 ? 'it' : 'them'}.`;
   show('welcome');
 }
 
@@ -362,7 +366,7 @@ function onStopped(code) {
   $('stopped-text').textContent = text;
   $('resume').textContent = button;
   $('status').textContent = '';
-  if ($('devices').open) $('devices').close();
+  for (const dialog of document.querySelectorAll('dialog[open]')) dialog.close();
   show('stopped');
 }
 $('resume').onclick = () => location.reload();
@@ -405,6 +409,7 @@ async function loadSaved() {
     }
     if (entry.state !== 'saved') entry.state = 'paused';
     inbox.set(entry.id, entry);
+    if (entry.state === 'saved' && isText(entry.item)) await readText(entry);
   }
   // Clear partial files nothing refers to any more.
   try {
@@ -441,41 +446,42 @@ const targetsOf = (item) => item.to ?? hub.others.map((d) => d.id);
 const isGiving = (item, peer) => giving.has(`${item.id}:${peer}`);
 
 const canReach = (to) => !!to && (to.id === null || !!hub.device(to.id));
-const askWhere = (to, count) =>
-  toast(`${to ? `${to.name} was removed, so nothing was sent. ` : ''}Choose where to send ${countFiles(count)}.`);
+const askWhere = (to, things) =>
+  toast(`${to ? `${to.name} was removed, so nothing was sent. ` : ''}Choose where to send ${countThings(things)}.`);
 
-/** Files the user picked, dropped or pasted. They go where the user had chosen at that moment, or nowhere. */
-async function sendFiles(files) {
+const sendFiles = (files) => sendThings([...files].map((file) => ({ file })));
+/** What the user picked, dropped, pasted or typed, as { file, kind, label }. It goes where the user had chosen at
+    that moment, or nowhere. */
+async function sendThings(things) {
   const to = target;
-  files = [...files];
-  if (!files.length) return;
+  if (!things.length) return;
   await sweep();
-  if (!ended && canReach(to)) await offer(files, to);
-  else await hold(files, to);
+  if (!ended && canReach(to)) await offer(things, to);
+  else await hold(things, to);
 }
 
 /** The chosen device is gone. Keep the files with the shares that wait, until the user picks another device. */
-async function hold(files, to) {
+async function hold(things, to) {
   const batch = crypto.randomUUID();
-  for (const [n, file] of files.entries()) {
-    const share = { id: crypto.randomUUID(), batch, n, account: account.id, file, at: Date.now() };
+  for (const [n, thing] of things.entries()) {
+    const share = { id: crypto.randomUUID(), batch, n, account: account.id, ...thing, at: Date.now() };
     await deviceDb.put('shared', share).catch(() => unstored.push({ ...share, unstored: true }));
   }
   await loadShares();
   render();
-  askWhere(to, files.length);
+  askWhere(to, things);
 }
 
-/** Put files on offer. Check the destination right before: nothing here waits until the files are on the list.
+/** Put things on offer. Check the destination right before: nothing here waits until the files are on the list.
     Returns the new items, which can be fewer than asked for when the list is full. */
-async function offer(files, to) {
-  const { accepted, refused } = takeWhatFits(files, outbox.length);
+async function offer(things, to) {
+  const { accepted, refused } = takeWhatFits(things, outbox.length);
   if (refused.length) {
     const limit = `Ferry can hold ${MAX_ITEMS} files at a time. Remove some, or zip them together.`;
-    toast(accepted.length ? `Only ${countFiles(accepted.length)} of ${files.length} added. ${limit}` : limit);
+    toast(accepted.length ? `Only ${countThings(accepted)} of ${things.length} added. ${limit}` : limit);
   }
   if (!accepted.length) return [];
-  const items = accepted.map((file) => ({
+  const items = accepted.map(({ file, kind, label }) => ({
     id: crypto.randomUUID(),
     name: file.name.slice(0, MAX_FILE_NAME),
     size: file.size,
@@ -484,6 +490,7 @@ async function offer(files, to) {
     to: to.id && [to.id],
     got: [],
     file,
+    ...(kind && { kind, label }),
   }));
   outbox.unshift(...items);
   render();
@@ -491,13 +498,7 @@ async function offer(files, to) {
 
   const recipients = targetsOf(items[0]);
   if (recipients.length) {
-    const size = items.reduce((n, i) => n + i.size, 0);
-    hub.notify(recipients, {
-      name: items[0].name.slice(0, MAX_NOTIFIED_NAME),
-      count: items.length,
-      size,
-      device: hub.me?.name || defaults.name,
-    });
+    hub.notify(recipients, newsOf(items, hub.me?.name || defaults.name, MAX_NOTIFIED_NAME));
   } else if (!refused.length) toast('Add another device to receive this. Open Devices to get a pairing code.');
 
   // Keep a copy so the offer survives closing the page. If there's no room, it lasts while the page is open.
@@ -539,20 +540,17 @@ async function sendShares(list, to) {
   if (ended || !list.length) return;
   if (!canReach(to)) {
     render();
-    return askWhere(to, list.length);
+    return askWhere(to, list);
   }
   // Some may have passed a day while they waited. Sending them now would give them another one.
   const ready = list.filter((share) => isFresh(share));
   const expired = list.filter((share) => !ready.includes(share));
   if (ready.length) await moveToOutbox(ready, to);
   for (const share of expired) await dropShare(share.id);
-  if (expired.length) toast(`${countFiles(expired.length)} waited for more than a day and will not be sent.`);
+  if (expired.length) toast(`${countThings(expired)} waited for more than a day and will not be sent.`);
 }
 async function moveToOutbox(list, to) {
-  const items = await offer(
-    list.map((s) => s.file),
-    to,
-  );
+  const items = await offer(list, to);
   // Items come back in the order given, so the first ones are those that were accepted.
   for (const [i, item] of items.entries()) {
     if (item.unsaved)
@@ -561,22 +559,37 @@ async function moveToOutbox(list, to) {
   }
 }
 
-/** Shared while signed in: the user has just picked Ferry, so send it without asking again. */
+/** Where shares from other apps go: { id, name }, or null to ask. Never everyone when a chosen device is gone. */
+async function shareTarget() {
+  const choice = (await db.get('kv', 'shareTo')) ?? 'all';
+  if (choice === 'all') return EVERYONE;
+  const last = choice === 'last' ? await db.get('kv', 'lastTarget') : null;
+  const device = last && hub.device(last.id);
+  lostTarget = last && !device ? last.name : '';
+  return device ? { id: device.id, name: device.name } : null;
+}
+
+/** Shared while signed in: the user has just picked Ferry, so send it where they want their shares to go. */
 async function sendSharedNow() {
   if (!hub.online) await new Promise((resolve) => hub.addEventListener('ready', resolve, { once: true }));
   const batch = (await waitingShares())
     .sort(inShareOrder)
     .filter((s) => s.batch === sharing && s.account === account.id);
+  const to = await shareTarget();
   if (ended) return;
-  await sendShares(batch, EVERYONE);
+  if (to) await sendShares(batch, to);
+  else target = null; // nothing goes out until the user has chosen
   sharing = null;
   await loadShares(); // whatever didn't fit now waits in plain sight
+  if (to || ended || !batch.length) return;
+  render();
+  if (!lostTarget) askWhere(null, batch);
 }
 
 function renderShares() {
   $('shares').hidden = !shares.length;
   if (!shares.length) return;
-  const names = shares.slice(0, 3).map((s) => cleanFileName(s.file.name));
+  const names = shares.slice(0, 3).map(labelOf);
   if (shares.length > 3) names.push(`${shares.length - 3} more`);
   $('shares-text').textContent = `Not sent yet: ${listNames(names)}`;
   $('send-shares').textContent = target ? `Send to ${target.name}` : 'Choose where to send';
@@ -653,7 +666,7 @@ function onGot({ detail: { from, item: id } }) {
   if (!item || item.got.includes(from)) return;
   item.got.push(from);
   if (!item.unsaved) db.put('outbox', item).catch(() => {});
-  toast(`${nameOf(from) || 'Your device'} has ${item.name}`);
+  toast(`${nameOf(from) || 'Your device'} has ${isText(item) ? 'your text' : item.name}`);
   render();
 }
 
@@ -674,14 +687,16 @@ function onItems({ detail }) {
   const items = joinOffers(partLists, detail);
   if (!items) return;
   const now = new Set();
-  let added = 0;
+  const added = [];
   for (const item of readOffers(items)) {
     const id = `${from}:${item.id}`;
     now.add(id);
     const entry = inbox.get(id);
     if (!entry) {
-      inbox.set(id, { id, peer: from, from: nameOf(from), item, state: 'offered', have: 0, at: Date.now() });
-      added++;
+      const news = { id, peer: from, from: nameOf(from), item, state: 'offered', have: 0, at: Date.now() };
+      inbox.set(id, news);
+      added.push(item);
+      if (isText(item)) download(news); // small, and there is nothing to decide
     } else if (entry.state === 'saved')
       hub.signal(from, { t: 'got', item: item.id }); // they missed our confirmation
     else if (entry.state === 'paused') download(entry);
@@ -692,13 +707,15 @@ function onItems({ detail }) {
       running.get(entry.id)?.abort();
       forget(entry);
     }
-  if (added) toast(added === 1 ? `New file from ${nameOf(from)}` : `${added} new files from ${nameOf(from)}`);
+  if (added.length === 1) toast(`New ${isText(added[0]) ? 'text' : 'file'} from ${nameOf(from)}`);
+  else if (added.some(isText)) toast(`New from ${nameOf(from)}: ${countThings(added)}`);
+  else if (added.length) toast(`${added.length} new files from ${nameOf(from)}`);
   if (ask) sendItems(from);
   render();
 }
 
-// One download at a time gives each the full speed of the connection.
-let line = Promise.resolve();
+// One download at a time gives each the full speed of the connection. Texts don't wait behind a large file.
+const lines = { file: Promise.resolve(), text: Promise.resolve() };
 function download(entry) {
   if (running.has(entry.id)) return;
   const controller = new AbortController();
@@ -707,7 +724,8 @@ function download(entry) {
   entry.problem = null;
   entry.storeAs ??= crypto.randomUUID();
   render();
-  line = line
+  const lane = isText(entry.item) ? 'text' : 'file';
+  lines[lane] = lines[lane]
     .then(() => fetchEntry(entry, controller.signal))
     .catch((e) => console.warn(e))
     .finally(() => {
@@ -733,7 +751,7 @@ async function fetchEntry(entry, signal) {
     } // onItems resumes it
     entry.state = 'moving';
     render();
-    const { file, ...saved } = entry;
+    const { file, text, isOpen, ...saved } = entry;
     await db.put('inbox', saved);
     const before = entry.have;
     try {
@@ -752,6 +770,7 @@ async function fetchEntry(entry, signal) {
       entry.state = 'saved';
       await db.put('inbox', { ...saved, state: 'saved', have: entry.have });
       hub.signal(entry.peer, { t: 'got', item: entry.item.id });
+      if (isText(entry.item)) return readText(entry);
       render();
       return save(entry);
     } catch (error) {
@@ -781,10 +800,34 @@ async function discardPart(entry) {
   entry.storeAs = crypto.randomUUID();
 }
 
+const storedFile = async (entry) => (await (await openFolder(folder)).getFileHandle(entry.storeAs)).getFile();
+
+/** Take a text that has arrived into the page, to show it. */
+async function readText(entry) {
+  try {
+    const stored = await storedFile(entry);
+    if (stored.size > MAX_TEXT) throw new Error('Too long for a text');
+    const text = await stored.text();
+    if (!ended) entry.text = text;
+  } catch {
+    if (ended) return;
+    toast('A text is no longer stored here. Send it again.');
+    await forget(entry);
+  }
+}
+async function copyText(entry) {
+  try {
+    await navigator.clipboard.writeText(entry.text);
+    toast('Copied');
+  } catch {
+    toast("This browser didn't allow copying. Select the text and copy it yourself.");
+  }
+}
+
 /** Hand the finished file to the browser's normal downloads. */
 async function save(entry) {
   try {
-    const stored = await (await (await openFolder(folder)).getFileHandle(entry.storeAs)).getFile();
+    const stored = await storedFile(entry);
     if (ended) return;
     const url = URL.createObjectURL(
       new File([stored], entry.item.name, { type: entry.item.type || 'application/octet-stream' }),
@@ -881,7 +924,7 @@ function render() {
     target = chosen ? { id: chosen.id, name: chosen.name } : null;
   }
   $('target-lost').hidden = !!target;
-  const lostText = target ? '' : `${lostTarget} was removed. Choose where to send.`;
+  const lostText = target ? '' : `${lostTarget ? `${lostTarget} was removed. ` : ''}Choose where to send.`;
   if ($('target-lost').textContent !== lostText) $('target-lost').textContent = lostText;
   const focused = document.activeElement?.name === 'target' ? document.activeElement.value : null;
   $('targets').hidden = !others.length && !!target;
@@ -897,6 +940,7 @@ function render() {
           checked: d.id === target?.id,
           onchange: () => {
             target = d.id ? { id: d.id, name: d.name } : EVERYONE;
+            if (d.id) db.put('kv', target, 'lastTarget').catch(() => {});
             render();
           },
         }),
@@ -914,20 +958,20 @@ function render() {
       const got = item.got.map((id) => nameOf(id) || 'a removed device');
       const waiting = targetsOf(item).filter((id) => !item.got.includes(id) && !moving.some((m) => m.id === id));
       const text = h('span', {});
-      const parts = [formatSize(item.size)];
+      const parts = [isText(item) ? 'Text' : formatSize(item.size)];
       if (got.length) parts.push(`delivered to ${listNames(got)}`);
       if (waiting.length) parts.push(`waiting for ${listNames(waiting.map((id) => nameOf(id) || 'a removed device'))}`);
       return h(
         'li',
         {},
-        h('p', { class: 'name' }, item.name),
+        h('p', { class: 'name' }, labelOf(item)),
         h('p', { class: 'detail' }, moving.length ? text : parts.join(', ')),
         h(
           'div',
           { class: 'buttons' },
           h(
             'button',
-            { class: 'plain', onclick: () => removeSent(item), 'aria-label': `Remove ${item.name}` },
+            { class: 'plain', onclick: () => removeSent(item), 'aria-label': `Remove ${labelOf(item)}` },
             'Remove',
           ),
         ),
@@ -940,8 +984,8 @@ function render() {
   const pending = outbox.filter((i) => targetsOf(i).some((id) => !i.got.includes(id)));
   $('keep-open').hidden = !pending.length;
   $('keep-open').textContent = pending.some((i) => i.unsaved)
-    ? 'Keep this page open until your other device has the file. There was no room to keep a copy.'
-    : 'Keep Ferry open here until your other device has the file.';
+    ? 'Keep this page open until your other device has everything. There was no room to keep a copy.'
+    : 'Keep Ferry open here until your other device has everything.';
 
   const behind = online.filter((d) => isOutdated(d.id) && splitOffers(offersFor(outbox, d.id)).length > 1);
   const newer = online.some((d) => d.protocol > PROTOCOL);
@@ -955,7 +999,7 @@ function render() {
   $('view-app').classList.toggle('has-arrivals', entries.length > 0);
   $('no-arrivals').hidden = entries.length > 0;
   $('no-arrivals').textContent = others.length
-    ? 'Files you send from your other devices appear here.'
+    ? 'Files and texts you send from your other devices appear here.'
     : 'Add your phone or tablet first: open Devices, then Show pairing code.';
   const offered = entries.filter((e) => e.state === 'offered' && hub.device(e.peer)?.online);
   $('download-all').hidden = offered.length < 2;
@@ -963,6 +1007,7 @@ function render() {
   $('arrivals').replaceChildren(
     ...entries.map((entry) => {
       const { item, state } = entry;
+      if (entry.text !== undefined) return textArrival(entry);
       const from = nameOf(entry.peer) || entry.from || 'removed device';
       const away = !hub.device(entry.peer)?.online;
       const text = h('p', { class: 'detail' });
@@ -1019,6 +1064,51 @@ function render() {
   renderDevices();
   renderTips();
   keepAwake(pending.length > 0 || running.size > 0);
+}
+
+/** A text that has arrived. Everything in it is put on the page as text, never as HTML. */
+function textArrival(entry) {
+  const from = nameOf(entry.peer) || entry.from || 'removed device';
+  const { pieces, isCut } = previewOf(entry.text, entry.isOpen);
+  const elsewhere = { target: '_blank', rel: 'noopener noreferrer' };
+  const plain = (label, action) =>
+    h('button', { class: 'plain', onclick: action, 'aria-label': `${label} text from ${from}` }, label);
+  const links = linksIn(entry.text);
+  const isOnlyLink = links.length === 1 && !/\s/.test(entry.text.trim());
+  const more = (isCut || entry.isOpen) && {
+    class: 'link more',
+    'aria-expanded': !!entry.isOpen,
+    onclick: () => {
+      entry.isOpen = !entry.isOpen;
+      render();
+      document.querySelector(`[data-entry="${CSS.escape(entry.id)}"] .more`)?.focus();
+    },
+  };
+  return h(
+    'li',
+    { class: 'text', 'data-entry': entry.id },
+    h('p', { class: 'detail' }, `Text from ${from}`),
+    h(
+      'p',
+      { class: 'words', dir: 'auto' },
+      ...pieces.map(({ text, href }) => (href ? h('a', { href, ...elsewhere }, text) : text)),
+    ),
+    more && h('button', more, entry.isOpen ? 'Show less' : 'Show all'),
+    h(
+      'div',
+      { class: 'buttons' },
+      // With several links the user picks one in the text.
+      links.length === 1 &&
+        h(
+          'a',
+          { class: 'button', href: links[0], ...elsewhere, 'aria-label': `Open ${new URL(links[0]).host}` },
+          'Open',
+        ),
+      plain('Copy', () => copyText(entry)),
+      !isOnlyLink && plain('Save as .txt', () => save(entry)),
+      plain('Clear', () => forget(entry).then(render)),
+    ),
+  );
 }
 
 /* A phone that goes to sleep drops the connection, so hold the screen on while something is under way. */
@@ -1096,7 +1186,18 @@ function renderDevices() {
   $('push-toggle').hidden = !pushPossible() || denied;
   $('push-toggle').textContent = hub.me?.push ? 'Turn off notifications' : 'Turn on notifications';
 }
+/** Where shares from other apps go. Kept for this account on this device. */
+async function showShareChoice() {
+  const [choice, last] = [(await db.get('kv', 'shareTo')) ?? 'all', await db.get('kv', 'lastTarget')];
+  if (ended) return;
+  const name = last && (nameOf(last.id) ?? last.name);
+  $('share-to-last').textContent = `Send to the device I chose last${name ? ` (${name})` : ''}`;
+  for (const option of document.querySelectorAll('[name="share-to"]')) option.checked = option.value === choice;
+}
+$('share-to').onchange = ({ target: option }) =>
+  db.put('kv', option.value, 'shareTo').catch(() => toast("This browser couldn't save that choice."));
 $('open-devices').onclick = () => {
+  showShareChoice();
   $('code-panel').hidden = true;
   $('show-code').hidden = false;
   $('devices').showModal();
@@ -1317,7 +1418,41 @@ addEventListener('drop', (event) => {
   sendFiles([...event.dataTransfer.files].filter((f) => !(folders.has(f.name) && !f.type)));
 });
 addEventListener('paste', (event) => {
-  if (canSend() && event.clipboardData?.files.length) sendFiles(event.clipboardData.files);
+  // In a field or a dialog, pasting does what it always does.
+  const isTyping = event.target.closest?.('textarea, input:not([type="radio"], [type="file"]), [contenteditable]');
+  if (!canSend() || isTyping || document.querySelector('dialog[open]')) return;
+  const { files } = event.clipboardData;
+  // Copying a file also puts its name on the clipboard as text, so files come first.
+  if (files.length) return sendFiles(files);
+  const text = textToSend(event.clipboardData.getData('text/plain'));
+  if (text) sendThings([text]);
 });
+
+/* ---------- typing a text ---------- */
+$('open-text').onclick = () => {
+  $('text-error').textContent = '';
+  $('send-text').textContent = target ? `Send to ${target.name}` : 'Send';
+  $('text-dialog').showModal();
+};
+$('close-text').onclick = () => $('text-dialog').close(); // what was typed stays for next time
+$('text').oninput = () => {
+  $('text-error').textContent = '';
+};
+$('text').onkeydown = (event) => {
+  if (event.key !== 'Enter' || !(event.ctrlKey || event.metaKey) || event.isComposing) return;
+  event.preventDefault();
+  $('text-form').requestSubmit();
+};
+$('text-form').onsubmit = async (event) => {
+  event.preventDefault();
+  const text = textToSend($('text').value);
+  if (!text) {
+    $('text-error').textContent = 'There is nothing to send yet. Type or paste something first.';
+    return $('text').focus();
+  }
+  $('text').value = '';
+  $('text-dialog').close();
+  await sendThings([text]);
+};
 
 start();

@@ -12,6 +12,17 @@ export const MAX_FILE_NAME = 200;
 export const MAX_NOTIFIED_NAME = 120;
 export const MAX_FILE_TYPE = 100;
 
+/* Texts. They travel as small files with this mark. */
+export const TEXT_KIND = 'text';
+export const TEXT_NAME = 'Text.txt';
+/** In bytes. A longer text is sent as an ordinary file. */
+export const MAX_TEXT = 100_000;
+/** In characters. Something longer that looks like a link stays plain text. */
+export const MAX_LINK = 4000;
+/** How much of a long text is shown before "Show all". */
+export const PREVIEW_LENGTH = 700;
+export const PREVIEW_LINES = 12;
+
 /* Devices */
 export const MAX_DEVICES = 20;
 export const MAX_DEVICE_NAME = 40;

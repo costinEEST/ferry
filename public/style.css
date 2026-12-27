@@ -66,7 +66,8 @@ h3 {
   font-weight: 700;
 }
 button,
-input {
+input,
+textarea {
   font: inherit;
   color: inherit;
 }
@@ -122,6 +123,10 @@ header .plain {
   color: inherit;
   font-weight: 600;
 }
+.button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
 .plain:hover {
   border-color: currentColor;
 }
@@ -172,14 +177,24 @@ form {
 form label {
   font-weight: 700;
 }
-input:not([type="file"]) {
+input:not([type="file"], [type="radio"]),
+textarea {
   width: 100%;
   min-height: 3rem;
   padding: 0.4rem 0.8rem;
   border: 1.5px solid var(--quiet);
   border-radius: 4px;
   background: var(--deck);
+}
+input:not([type="file"], [type="radio"]) {
   letter-spacing: 0.06em;
+}
+textarea {
+  field-sizing: content;
+  min-height: 7.5rem;
+  max-height: 50dvh;
+  line-height: 1.5;
+  resize: vertical;
 }
 
 #view-app {
@@ -346,6 +361,9 @@ legend {
     min-height: 8.5rem;
   }
 }
+#open-text {
+  justify-self: start;
+}
 #keep-open {
   font-weight: 600;
 }
@@ -410,6 +428,30 @@ legend {
     grid-row: auto;
     margin-top: 0.5rem;
   }
+}
+/* A text that has arrived: the words first, then what you can do with them. */
+.cargo > li.text {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.35rem;
+}
+.words {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.words a {
+  color: inherit;
+  font-weight: 600;
+  text-underline-offset: 0.2em;
+}
+.more {
+  justify-self: start;
+  min-height: 1.75rem;
+}
+.text .buttons {
+  grid-column: 1;
+  grid-row: auto;
+  flex-wrap: wrap;
+  margin-top: 0.35rem;
 }
 .empty {
   color: var(--quiet);
@@ -522,6 +564,28 @@ dialog[open] {
   display: flex;
   flex-wrap: wrap;
   gap: 0.5rem;
+}
+#share-to {
+  border: 0;
+  min-width: 0;
+}
+#share-to label {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  min-height: 2.5rem;
+  cursor: pointer;
+}
+#share-to input {
+  flex: none;
+  width: 1.2rem;
+  height: 1.2rem;
+  margin: 0;
+  accent-color: var(--act);
+}
+#share-to span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 dialog section {
   display: grid;

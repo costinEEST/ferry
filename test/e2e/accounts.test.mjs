@@ -202,7 +202,7 @@ test('a slow sign-out does not touch the account that signed in meanwhile', asyn
   const tab = await context.newPage();
   server.outside.github = FRIEND;
   await tab.goto(`${base}/auth/login`);
-  await tab.getByRole('heading', { name: /Ready to download|Pair this device/ }).waitFor();
+  await tab.getByRole('heading', { name: /From your other devices|Pair this device/ }).waitFor();
   await tab.evaluate(async () => (await ferry()).deviceDb.put('kv', 77, 'pushOwner')); // it turned notifications on
   await page.evaluate(() => globalThis.answer());
   await page.waitForTimeout(1000);
@@ -282,7 +282,7 @@ test('a share that an account has sent is never shown to another, also when stor
 
   await signOut(page);
   await enter(page, FRIEND);
-  await page.getByRole('heading', { name: /Ready to download|Pair this device/ }).waitFor();
+  await page.getByRole('heading', { name: /From your other devices|Pair this device/ }).waitFor();
   assert.equal(await page.locator('#shares').isVisible(), false);
   assert.equal(await waiting.textContent(), '');
   await context.clearCookies();
@@ -352,7 +352,7 @@ test('files from version 1.0 go only to the account that proves and confirms the
   await enter(laptop.page, OWNER);
   // This account may already be paired from the test above.
   const again = laptop.page.getByRole('button', { name: 'Start again' });
-  await again.or(laptop.page.getByRole('heading', { name: 'Ready to download' })).waitFor();
+  await again.or(laptop.page.getByRole('heading', { name: 'From your other devices' })).waitFor();
   if (await again.isVisible()) {
     laptop.page.once('dialog', (d) => d.accept());
     await again.click();

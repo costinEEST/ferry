@@ -61,7 +61,7 @@ test('files cross between a laptop and a phone', async (t) => {
   await phone.page.getByText('does not match').waitFor();
   await phone.page.goto('about:blank');
   await phone.page.goto(`${base}/#pair=${code}`);
-  await phone.page.getByRole('heading', { name: 'Ready to download' }).waitFor();
+  await phone.page.getByRole('heading', { name: 'From your other devices' }).waitFor();
   assert.ok(!phone.page.url().includes(code), 'code is removed from the address bar');
   await laptop.page.locator('#status', { hasText: 'connected' }).waitFor();
   step('a wrong code is refused, the QR link pairs');
@@ -271,7 +271,7 @@ test('files cross between a laptop and a phone', async (t) => {
   await phone.page.getByRole('heading', { name: 'Pair this device' }).waitFor();
   phone.page.once('dialog', (d) => d.accept());
   await phone.page.getByRole('button', { name: 'Start again' }).click();
-  await phone.page.getByRole('heading', { name: 'Ready to download' }).waitFor();
+  await phone.page.getByRole('heading', { name: 'From your other devices' }).waitFor();
   await laptop.page.getByRole('heading', { name: 'Pairing was started again' }).waitFor();
   const before = await phone.page.evaluate(async () => (await (await ferry()).db.get('kv', 'keys')).code);
   await phone.page.getByRole('button', { name: 'Devices', exact: true }).click();
@@ -282,7 +282,7 @@ test('files cross between a laptop and a phone', async (t) => {
     phone.page.waitForEvent('load'),
     phone.page.getByRole('button', { name: 'Replace this code' }).click(),
   ]);
-  await phone.page.getByRole('heading', { name: 'Ready to download' }).waitFor();
+  await phone.page.getByRole('heading', { name: 'From your other devices' }).waitFor();
   assert.notEqual(await phone.page.evaluate(async () => (await (await ferry()).db.get('kv', 'keys')).code), before);
   step('starting again or replacing the code locks out the old pairing');
 

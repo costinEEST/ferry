@@ -1,5 +1,5 @@
 // The rules for what is on offer, to whom and for how long. Pure functions, so they can be tested on their own.
-import { MAX_FILE_TYPE, MAX_ITEMS, MAX_OFFER_BYTES, OFFER_LIFETIME } from './constants.js';
+import { MAX_FILE_TYPE, MAX_ITEMS, MAX_OFFER_BYTES, MAX_TEXT, OFFER_LIFETIME, TEXT_KIND } from './constants.js';
 import { cleanFileName, toBytes } from './utils.js';
 
 export const isFresh = ({ at }, now = Date.now()) => now - at < OFFER_LIFETIME;
@@ -16,7 +16,14 @@ const isFor = (item, peer) => !item.to || item.to.includes(peer);
 export const offersFor = (outbox, peer, { now = Date.now(), isMoving = () => false } = {}) =>
   outbox
     .filter((item) => isFor(item, peer) && !item.got.includes(peer) && (isFresh(item, now) || isMoving(item)))
-    .map(({ id, name, size, type, at }) => ({ id, name, size, type: type.slice(0, MAX_FILE_TYPE), at }));
+    .map(({ id, name, size, type, at, kind }) => ({
+      id,
+      name,
+      size,
+      type: type.slice(0, MAX_FILE_TYPE),
+      at,
+      ...(kind && { kind }),
+    }));
 
 /** The file a device asked for, if we still offer it to that device. */
 export const findOffer = (outbox, id, peer, now = Date.now()) =>
@@ -38,6 +45,8 @@ export const readOffers = (items) =>
       name: cleanFileName(raw.name),
       size: raw.size,
       type: String(raw.type || '').slice(0, MAX_FILE_TYPE),
+      // A text is fetched and shown without asking, so don't take the other side's word for what is one.
+      ...(raw.kind === TEXT_KIND && raw.size > 0 && raw.size <= MAX_TEXT && { kind: TEXT_KIND }),
     }));
 
 /** Cut a list of offers into parts that each fit in one message. An empty list is one empty part. */
