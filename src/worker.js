@@ -21,8 +21,12 @@ export default {
         return login(url, env);
       case 'GET /auth/callback':
         return callback(request, url, env);
-      case 'POST /auth/logout':
+      case 'POST /auth/logout': {
+        // A page asks to sign out its own account. By now, someone else may have signed in.
+        const user = await currentUser(request, env);
+        if (user && url.searchParams.get('account') !== String(user.id)) return json({ error: 'other-account' }, 409);
         return new Response(null, { status: 204, headers: { 'Set-Cookie': cookie(SESSION_COOKIE, '', 0) } });
+      }
       case 'GET /api/me': {
         const user = await currentUser(request, env);
         if (!user) return json({ error: 'signed-out' }, 401);

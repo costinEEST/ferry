@@ -5,6 +5,8 @@ import {
   MAX_ITEMS,
   MAX_NOTIFIED_NAME,
   PROTOCOL,
+  PUSH_LOCK,
+  PUSH_LOCK_TIMEOUT,
   SWEEP_EVERY,
 } from './constants.js';
 import { cleanCode, keysFrom, newCode } from './crypto.js';
@@ -159,6 +161,11 @@ function checkAccount() {
     });
   return asking;
 }
+/** After a question that may have been open for a while: is this account still signed in? */
+async function stillHere() {
+  await checkAccount();
+  return !ended;
+}
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) checkAccount();
 });
@@ -186,6 +193,7 @@ async function start() {
       }[error] || 'GitHub sign-in did not finish. Try again.';
   }
 
+  const markedBefore = await deviceDb.get('kv', 'account');
   let response;
   try {
     response = await fetch('/api/me');
@@ -194,7 +202,7 @@ async function start() {
     addEventListener('online', () => location.reload(), { once: true });
     return;
   }
-  if (response.status === 401) return welcome();
+  if (response.status === 401) return welcome(markedBefore);
   if (!response.ok) {
     $('status').textContent = 'Ferry is not answering. Reload the page to try again.';
     return;
@@ -207,7 +215,7 @@ async function start() {
   ({ db, folder } = await openAccount(account.id));
   if (ended) return;
   await deviceDb.put('kv', account.id, 'account');
-  await dropForeignPush();
+  dropForeignPush().catch((e) => console.warn('Push', e)); // first in line for the lock, so before we subscribe
   legacy = await unclaimedLegacy();
   deviceId = await db.get('kv', 'deviceId');
   if (!deviceId) {
@@ -241,9 +249,10 @@ async function start() {
     );
 }
 
-async function welcome() {
+async function welcome(markedBefore) {
+  if (heard != null) return location.reload(); // someone signed in while we asked
   pages.postMessage(null);
-  await deviceDb.remove('kv', 'account');
+  await deviceDb.removeIf('kv', 'account', markedBefore);
   const waiting = (await waitingShares()).filter((s) => isFresh(s));
   $('waiting-shares').hidden = !waiting.length;
   $('waiting-shares').textContent =
@@ -289,6 +298,7 @@ async function findKeys(keyId) {
     keys = linked;
     await db.put('kv', keys, 'keys');
   }
+  if (ended) return null;
   await deviceDb.remove('kv', 'pendingCode');
   return keys;
 }
@@ -309,8 +319,7 @@ async function offerLegacy(keyId) {
     await db.put('kv', true, 'legacyDeclined');
     return false;
   }
-  await checkAccount(); // the question may have been open for a while
-  if (ended) return true;
+  if (!(await stillHere())) return true;
   await claimLegacy(old, account.id);
   location.reload();
   return true;
@@ -374,7 +383,9 @@ $('pair-form').onsubmit = async (event) => {
 };
 async function startAgain() {
   if (!confirm('Create a new pairing code? Every other device will have to be paired again.')) return;
+  if (!(await stillHere())) return;
   await db.remove('kv', 'keys');
+  if (ended) return;
   await deviceDb.remove('kv', 'pendingCode');
   hub.send({ type: 'reset' });
   if (!$('view-app').hidden) setTimeout(() => location.reload(), 800);
@@ -584,7 +595,7 @@ $('send-shares').onclick = async () => {
   }
 };
 $('drop-shares').onclick = async () => {
-  for (const share of shares) await dropShare(share.id);
+  for (const share of shares) if (!ended) await dropShare(share.id);
   await loadShares();
 };
 
@@ -1068,8 +1079,8 @@ function renderDevices() {
               {
                 class: 'plain',
                 'aria-label': `Remove ${d.name}`,
-                onclick: () => {
-                  if (confirm(`Remove ${d.name}?`)) hub.send({ type: 'forget', id: d.id });
+                onclick: async () => {
+                  if (confirm(`Remove ${d.name}?`) && (await stillHere())) hub.send({ type: 'forget', id: d.id });
                 },
               },
               'Remove',
@@ -1087,9 +1098,9 @@ $('open-devices').onclick = () => {
   $('devices').showModal();
 };
 $('close-devices').onclick = () => $('devices').close();
-$('rename').onclick = () => {
+$('rename').onclick = async () => {
   const name = prompt('Name for this device', hub.me?.name || defaults.name);
-  if (name?.trim()) hub.send({ type: 'rename', name });
+  if (name?.trim() && (await stillHere())) hub.send({ type: 'rename', name });
 };
 $('show-code').onclick = () => {
   const qr = globalThis.qrcode(0, 'M');
@@ -1102,10 +1113,14 @@ $('show-code').onclick = () => {
   $('code-panel').hidden = false;
 };
 $('logout').onclick = async () => {
-  await releasePush();
-  const response = await fetch('/auth/logout', { method: 'POST' }).catch(() => null);
+  await releasePush().catch((e) => console.warn('Push', e));
+  if (ended) return;
+  const response = await fetch(`/auth/logout?account=${account.id}`, { method: 'POST' }).catch(() => null);
+  if (ended) return;
+  if (response?.status === 409) return endSession(); // another account is signed in, and stays so
   if (!response?.ok) return toast('Could not sign out. Check your internet connection and try again.');
-  await deviceDb.remove('kv', 'account');
+  await deviceDb.removeIf('kv', 'account', account.id);
+  if (ended) return;
   pages.postMessage(null);
   location.reload();
 };
@@ -1169,26 +1184,39 @@ function renderTips() {
   $('tips').hidden = !tips.length;
 }
 
+/* A browser has one push subscription, whichever account is signed in. `pushOwner` says whose it is. Pages take
+   turns to change it, and look again who owns it right before they do. */
+const withPush = (work, options = {}) =>
+  navigator.locks.request(PUSH_LOCK, options, async () => {
+    if (!ended) await work();
+  });
+
 async function subscribe() {
   const { pushManager } = await navigator.serviceWorker.ready;
   const options = { userVisibleOnly: true, applicationServerKey: fromBase64Url(account.vapidPublicKey) };
-  let sub;
-  try {
-    sub = await pushManager.subscribe(options);
-  } catch (error) {
-    if (error.name !== 'InvalidStateError') throw error; // made with an older server key: replace it
-    await (await pushManager.getSubscription())?.unsubscribe();
-    sub = await pushManager.subscribe(options);
-  }
-  if (ended) return;
-  await deviceDb.put('kv', account.id, 'pushOwner');
-  hub.send({ type: 'push', subscription: sub.toJSON() });
+  await withPush(async () => {
+    let sub;
+    try {
+      sub = await pushManager.subscribe(options);
+    } catch (error) {
+      if (error.name !== 'InvalidStateError') throw error; // made with an older server key: replace it
+      const old = await pushManager.getSubscription();
+      if (ended) return;
+      await old?.unsubscribe();
+      if (ended) return;
+      sub = await pushManager.subscribe(options);
+    }
+    if (ended) return;
+    await deviceDb.put('kv', account.id, 'pushOwner');
+    hub.send({ type: 'push', subscription: sub.toJSON() });
+  });
 }
 async function turnPushOn() {
   if ((await Notification.requestPermission()) !== 'granted') {
     toast('Notifications are blocked. You can allow them in the browser settings for this site.');
     return render();
   }
+  if (ended) return;
   await db.remove('kv', 'pushOff');
   try {
     await subscribe();
@@ -1201,22 +1229,30 @@ async function turnPushOn() {
 }
 async function turnPushOff() {
   await db.put('kv', true, 'pushOff');
-  await releasePush();
+  await releasePush().catch((e) => console.warn('Push', e));
 }
 /** Stop push for this account here, without changing what the user chose. */
 async function releasePush() {
   hub.send({ type: 'push', subscription: null });
-  await unsubscribe();
+  // Don't let a page that is stuck keep the user from signing out. The server has already forgotten the address.
+  const signal = AbortSignal.timeout(PUSH_LOCK_TIMEOUT);
+  await withPush(() => unsubscribe((owner) => owner === undefined || owner === account.id), { signal });
 }
-/** A browser has one push address. If another account used it last, drop it so its news stops coming here. */
+/** If another account used the subscription last, drop it so its news stops coming here. */
 async function dropForeignPush() {
-  const owner = await deviceDb.get('kv', 'pushOwner');
-  if (owner !== undefined && owner !== account.id) await unsubscribe();
+  await withPush(async () => {
+    const isForeign = (owner) => owner !== undefined && owner !== account.id;
+    if (isForeign(await deviceDb.get('kv', 'pushOwner')) && (await stillHere())) await unsubscribe(isForeign);
+  });
 }
-async function unsubscribe() {
-  await deviceDb.remove('kv', 'pushOwner');
+/** Only inside withPush. */
+async function unsubscribe(mayDrop) {
   const registration = await navigator.serviceWorker?.getRegistration();
-  await (await registration?.pushManager?.getSubscription())?.unsubscribe();
+  const sub = await registration?.pushManager?.getSubscription();
+  const owner = await deviceDb.get('kv', 'pushOwner');
+  if (ended || !mayDrop(owner)) return;
+  await sub?.unsubscribe();
+  await deviceDb.removeIf('kv', 'pushOwner', owner);
 }
 async function syncPush() {
   if (pushPossible() && Notification.permission === 'granted' && !(await db.get('kv', 'pushOff')))

@@ -36,6 +36,15 @@ function database(name, stores) {
     all: (store) => run(store, 'readonly', (s) => s.getAll()),
     put: (store, value, key) => run(store, 'readwrite', (s) => (key === undefined ? s.put(value) : s.put(value, key))),
     remove: (store, key) => run(store, 'readwrite', (s) => s.delete(key)),
+    /** Remove a value only if it is still the one we expect. */
+    removeIf: (store, key, expected) =>
+      run(store, 'readwrite', (s) => {
+        const found = s.get(key);
+        found.onsuccess = () => {
+          if (found.result === expected) s.delete(key);
+        };
+        return found;
+      }),
     /** Write `value` under every key that is still free. Returns the keys that hold it now. */
     async claim(store, keys, value) {
       const held = [];

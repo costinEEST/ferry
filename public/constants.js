@@ -52,6 +52,9 @@ export const STUN_SERVERS = ['stun:stun.cloudflare.com:3478', 'stun:stun.l.googl
 export const DEVICE_DB = 'ferry-device';
 /** Open pages tell each other here which account is signed in. */
 export const ACCOUNT_CHANNEL = 'ferry-account';
+/** Held by the page that is changing this browser's one push subscription. */
+export const PUSH_LOCK = 'ferry-push';
+export const PUSH_LOCK_TIMEOUT = 5 * SECOND;
 export const ACCOUNT_DB_PREFIX = 'ferry-account-';
 export const FOLDER_PREFIX = 'incoming-';
 /** Version 1.0 kept everything here, whoever was signed in. */

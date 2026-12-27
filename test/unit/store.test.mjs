@@ -87,3 +87,11 @@ test('a share belongs to the first account that sends it, and its record is not 
   for (const id of ['free', 'taken']) await removeShare(id);
   assert.equal(await deviceDb.get('kv', 'share-owner:free'), undefined);
 });
+
+test('a value is removed only while it is the expected one', async () => {
+  await deviceDb.put('kv', 2, 'account');
+  await deviceDb.removeIf('kv', 'account', 1);
+  assert.equal(await deviceDb.get('kv', 'account'), 2);
+  await deviceDb.removeIf('kv', 'account', 2);
+  assert.equal(await deviceDb.get('kv', 'account'), undefined);
+});

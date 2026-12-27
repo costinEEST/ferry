@@ -105,9 +105,11 @@ self.addEventListener('push', (event) => {
         tag = 'file';
       try {
         const { from, sealed } = event.data.json();
-        const { db } = await openAccount(await deviceDb.get('kv', 'account'));
+        const account = await deviceDb.get('kv', 'account');
+        const { db } = await openAccount(account);
         const [keys, me] = await Promise.all([db.get('kv', 'keys'), db.get('kv', 'deviceId')]);
         const news = await unseal(keys.seal, from, me, sealed);
+        if ((await deviceDb.get('kv', 'account')) !== account) throw new Error('Someone else signed in');
         title = news.count > 1 ? `${news.count} files from ${news.device}` : news.name;
         body =
           news.count > 1

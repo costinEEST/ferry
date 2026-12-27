@@ -56,6 +56,18 @@ test('sign-in needs the state it started with', async () => {
   assert.match(right.headers.getSetCookie()[0], /^__Host-ferry=.+HttpOnly; Secure/);
 });
 
+test('a page can sign out only its own account', async () => {
+  const signOut = async (query, user) => {
+    const headers = { Origin: base, ...(user && { Cookie: await cookieFor(user) }) };
+    const response = await fetch(`${base}/auth/logout${query}`, { method: 'POST', headers });
+    return [response.status, response.headers.has('Set-Cookie')];
+  };
+  assert.deepEqual(await signOut(`?account=${OWNER.id}`, OWNER), [204, true]);
+  assert.deepEqual(await signOut(`?account=${OWNER.id}`, FRIEND), [409, false]);
+  assert.deepEqual(await signOut('', OWNER), [409, false]);
+  assert.deepEqual(await signOut(`?account=${OWNER.id}`), [204, true], 'a session that has ended is cleared');
+});
+
 test('signing out clears the cookie, and unknown addresses are not found', async () => {
   const out = await fetch(`${base}/auth/logout`, { method: 'POST', headers: { Origin: base } });
   assert.match(out.headers.get('Set-Cookie'), /^__Host-ferry=;.*Max-Age=0/);

@@ -16,7 +16,7 @@ before(async () => {
   browsers = startBrowsers(base);
 });
 after(async () => {
-  await browsers?.stop(passed < 6);
+  await browsers?.stop(passed < 7);
   await server?.stop();
 });
 
@@ -143,7 +143,7 @@ test('a page left open for one account stops when another signs in, and shows no
   await old.locator('#sent .name', { hasText: 'first-account.txt' }).waitFor();
   await tab.goto(`${base}/style.css`);
   await tab.evaluate(async () => {
-    await fetch('/auth/logout', { method: 'POST' });
+    await fetch('/auth/logout?account=501', { method: 'POST' });
   });
   await tab.goto(base);
   await stopped.waitFor();
@@ -164,6 +164,65 @@ test('a page left open for one account stops when another signs in, and shows no
 
   watcher.ws.close();
   await shared.close();
+  passed++;
+});
+
+test('a slow sign-out does not touch the account that signed in meanwhile', async () => {
+  const { context, page, close } = await browsers.device('slow');
+  const stopped = page.getByRole('heading', { name: 'Your sign-in changed' });
+  const state = (tab) =>
+    tab.evaluate(async () => {
+      const response = await fetch('/api/me');
+      const { deviceDb } = await ferry();
+      return {
+        signedIn: response.ok && (await response.json()).id,
+        marked: await deviceDb.get('kv', 'account'),
+        pushOwner: await deviceDb.get('kv', 'pushOwner'),
+      };
+    });
+  await enter(page, { id: 504, login: OWNER.login });
+  await ready(page);
+  // The browser answers slowly when the page asks for its push subscription.
+  await page.evaluate(async () => {
+    const answer = new Promise((resolve) => {
+      globalThis.answer = resolve;
+    });
+    globalThis.dropped = 0;
+    const subscription = { unsubscribe: async () => globalThis.dropped++ };
+    navigator.serviceWorker.getRegistration = async () => {
+      globalThis.asked = true;
+      await answer;
+      return { pushManager: { getSubscription: async () => subscription } };
+    };
+  });
+  await page.getByRole('button', { name: 'Devices', exact: true }).click();
+  await page.getByRole('button', { name: 'Sign out' }).click();
+  await page.waitForFunction(() => globalThis.asked);
+
+  const tab = await context.newPage();
+  server.outside.github = FRIEND;
+  await tab.goto(`${base}/auth/login`);
+  await tab.getByRole('heading', { name: /Ready to download|Pair this device/ }).waitFor();
+  await tab.evaluate(async () => (await ferry()).deviceDb.put('kv', 77, 'pushOwner')); // it turned notifications on
+  await page.evaluate(() => globalThis.answer());
+  await page.waitForTimeout(1000);
+  assert.deepEqual(await state(tab), { signedIn: FRIEND.id, marked: FRIEND.id, pushOwner: FRIEND.id });
+  assert.equal(await page.evaluate(() => globalThis.dropped), 0, 'the subscription of the other account stays');
+  assert.ok(await stopped.isVisible());
+
+  // Pressing Sign out in a page that has not noticed yet.
+  await tab.goto('about:blank');
+  await context.clearCookies();
+  await enter(page, { id: 504, login: OWNER.login });
+  await ready(page);
+  const [name, value] = (await cookieFor(FRIEND)).split('=');
+  await context.addCookies([
+    { name, value, domain: 'localhost', path: '/', secure: true, httpOnly: true, sameSite: 'Lax' },
+  ]);
+  await page.evaluate(() => document.getElementById('logout').click());
+  await stopped.waitFor();
+  assert.equal((await state(page)).signedIn, FRIEND.id);
+  await close();
   passed++;
 });
 
