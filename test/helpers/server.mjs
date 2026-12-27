@@ -19,7 +19,7 @@ export async function startServer() {
   ]).toString('base64url');
 
   /** Who GitHub says is signing in, and what reached the push service. Tests change and read these. */
-  const outside = { github: OWNER, pushes: [], pushStatus: 201 };
+  const outside = { github: OWNER, pushes: [], pushStatus: 201, pushHeaders: {}, strangers: [] };
   const text = (value) => ({ type: 'plain_text', value });
   const worker = await startWorker({
     config: 'wrangler.jsonc',
@@ -45,8 +45,9 @@ export async function startServer() {
         if (hostname === 'fcm.googleapis.com') {
           const body = Buffer.from(await request.arrayBuffer());
           outside.pushes.push({ headers: Object.fromEntries(request.headers), body });
-          return new Response(null, { status: outside.pushStatus });
+          return new Response(null, { status: outside.pushStatus, headers: outside.pushHeaders });
         }
+        outside.strangers.push(hostname);
         return new Response('blocked', { status: 502 });
       },
     },

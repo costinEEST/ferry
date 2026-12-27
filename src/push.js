@@ -18,6 +18,8 @@ export async function sendPush(env, origin, subscription, payload) {
   try {
     const response = await fetch(subscription.endpoint, {
       method: 'POST',
+      // Only the checked address may be called. A redirect counts as a refusal and is not followed.
+      redirect: 'manual',
       headers: {
         Authorization: await vapid(env, subscription.endpoint, env.VAPID_CONTACT || origin),
         'Content-Encoding': 'aes128gcm',

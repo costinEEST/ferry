@@ -172,7 +172,16 @@ test('push reaches the push service sealed and signed, and a dead address is for
   assert.ok(await webcrypto.subtle.verify(hash, key, Buffer.from(signature, 'base64url'), signed));
   assert.equal(JSON.parse(Buffer.from(claims, 'base64url')).aud, 'https://fcm.googleapis.com');
 
-  server.outside.pushStatus = 410;
+  // A push service that redirects is not followed, and the address is kept.
+  Object.assign(server.outside, { pushStatus: 307, pushHeaders: { Location: 'https://elsewhere.example/steal' } });
+  sender.send({ type: 'notify', messages: [{ to: 'device-b', sealed: 'redirected' }] });
+  while (pushes.length < 2) await new Promise((r) => setTimeout(r, 20));
+  await new Promise((r) => setTimeout(r, 300));
+  assert.deepEqual(server.outside.strangers, [], 'only the push service is called');
+  sender.send({ type: 'rename', name: 'device-a' });
+  await sender.next(hasPush(true));
+
+  Object.assign(server.outside, { pushStatus: 410, pushHeaders: {} });
   sender.send({ type: 'notify', messages: [{ to: 'device-b', sealed: 'again' }] });
   await sender.next(hasPush(false));
 });
