@@ -361,9 +361,6 @@ legend {
     min-height: 8.5rem;
   }
 }
-#open-text {
-  justify-self: start;
-}
 #keep-open {
   font-weight: 600;
 }
@@ -428,6 +425,12 @@ legend {
     grid-row: auto;
     margin-top: 0.5rem;
   }
+}
+.cargo progress {
+  grid-column: 1 / -1;
+  width: 100%;
+  margin-top: 0.4rem;
+  accent-color: var(--act);
 }
 /* Sent together: no line in between. */
 .cargo > li.together {

@@ -58,12 +58,17 @@
       </div>
       <label id="quay" for="picker">
         <input id="picker" type="file" multiple>
-        <span class="with-mouse"><strong>Drop files here</strong>or click to choose them</span>
+        <span class="with-mouse"><strong>Drop files or folders here</strong>or click to choose them</span>
         <span class="with-touch"><strong>Choose files</strong>or share them to Ferry from another app</span>
       </label>
-      <button type="button" id="open-text" class="plain">Send text or a link</button>
+      <div class="actions">
+        <button type="button" id="open-text" class="plain">Send text or a link</button>
+        <button type="button" id="open-folder" class="plain" hidden>Choose a folder</button>
+        <input id="folder-picker" type="file" webkitdirectory hidden>
+      </div>
       <p id="keep-open" hidden></p>
       <p id="outdated" class="problem" role="status" hidden></p>
+      <ul id="preparing" class="cargo" aria-label="Folders being prepared"></ul>
       <ul id="sent" class="cargo"></ul>
     </section>
 

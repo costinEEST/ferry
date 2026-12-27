@@ -3,7 +3,7 @@ import { unseal } from './crypto.js';
 import { deviceDb, openAccount, shareChoice } from './store.js';
 import { describeNews, joinShared, textToSend } from './text.js';
 
-const CACHE = 'ferry-v3';
+const CACHE = 'ferry-v4';
 const SHELL = [
   '/',
   '/style.css',
@@ -17,6 +17,9 @@ const SHELL = [
   '/hub.js',
   '/transfer.js',
   '/disk.js',
+  '/folders.js',
+  '/zipper.js',
+  '/vendor/zip-2.29.0.js',
   '/vendor/qrcode.js',
   '/vendor/overpass-latin-wght-normal.woff2',
   '/vendor/overpass-latin-ext-wght-normal.woff2',

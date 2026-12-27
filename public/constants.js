@@ -23,6 +23,21 @@ export const MAX_LINK = 4000;
 export const PREVIEW_LENGTH = 700;
 export const PREVIEW_LINES = 12;
 
+/* Folders. Each is sent as one zip archive. */
+/** Files and folders in one folder. Each takes about 25 kB of memory while the archive is made, however small it is:
+    10,000 took 370 MB in Chrome, 50,000 took 1 GB, which is too much for a phone. */
+export const MAX_FOLDER_FILES = 10_000;
+/** Files that are compressed already, by the end of their name. They go into the archive as they are. */
+export const PACKED_TYPES = new Set(
+  (
+    'jpg jpeg png gif webp avif heic heif jxl ' +
+    'mp4 m4v mov webm mkv avi mpg mpeg 3gp ' +
+    'mp3 m4a aac ogg oga opus flac wma ' +
+    'zip gz tgz bz2 tbz xz txz zst br 7z rar lz4 cab ' +
+    'docx xlsx pptx odt ods odp epub jar apk aab ipa dmg pkg msi crx woff woff2'
+  ).split(' '),
+);
+
 /* Devices */
 export const MAX_DEVICES = 20;
 export const MAX_DEVICE_NAME = 40;
@@ -65,6 +80,8 @@ export const DEVICE_DB = 'ferry-device';
 export const ACCOUNT_CHANNEL = 'ferry-account';
 /** Held by the page that is changing this browser's one push subscription. */
 export const PUSH_LOCK = 'ferry-push';
+/** With the name of an archive: held by the page that is making it. */
+export const ARCHIVE_LOCK = 'ferry-archive:';
 export const PUSH_LOCK_TIMEOUT = 5 * SECOND;
 export const ACCOUNT_DB_PREFIX = 'ferry-account-';
 export const FOLDER_PREFIX = 'incoming-';
