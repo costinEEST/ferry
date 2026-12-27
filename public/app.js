@@ -828,9 +828,12 @@ function render() {
 }
 
 /* A phone that goes to sleep drops the connection, so hold the screen on while something is under way. */
-let lock;
+let lock,
+  awake = false;
 async function keepAwake(on) {
+  awake = on;
   if (!on) {
+    if (lock === 'asking') return; // let go as soon as we have it
     lock?.release().catch(() => {});
     lock = null;
     return;
@@ -842,6 +845,7 @@ async function keepAwake(on) {
     lock.addEventListener('release', () => {
       lock = null;
     });
+    if (!awake) keepAwake(false);
   } catch {
     lock = null;
   }
