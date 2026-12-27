@@ -1,0 +1,1081 @@
+import { CLOSE, MAX_ITEMS, MAX_NOTIFIED_NAME, SWEEP_EVERY } from './constants.js';
+import { cleanCode, keysFrom, newCode } from './crypto.js';
+import { HubLink } from './hub.js';
+import { findOffer, inShareOrder, isFresh, offersFor, readOffers, sharesToConfirm, takeWhatFits } from './queue.js';
+import { claimLegacy, deviceDb, openAccount, openFolder, removeFile, unclaimedLegacy } from './store.js';
+import { give, receive } from './transfer.js';
+import { cleanFileName, countFiles, formatSize, fromBase64Url, listNames, wait } from './utils.js';
+
+const $ = (id) => document.getElementById(id);
+
+let hub, account, deviceId, defaults, keys;
+let db, folder; // private storage of the signed-in account
+let legacy = null; // files and pairing from version 1.0 that no account has claimed
+let shares = []; // files from the share menu that wait for the user's go-ahead
+let sharing = null; // the batch that is being sent right now, without asking
+let target = 'all';
+let outbox = []; // files we offer: { id, name, size, type, at, to: null | [ids], got: [ids], file, unsaved, share }
+const giving = new Map(); // `${item}:${peer}` -> bytes confirmed
+const inbox = new Map(); // `${peer}:${item}` -> { id, peer, from, item, state, have, storeAs, at, problem }
+const running = new Map(); // inbox id -> AbortController
+
+/* ---------- small helpers ---------- */
+function h(tag, props = {}, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k === 'class') el.className = v;
+    else if (k in el) el[k] = v;
+    else el.setAttribute(k, v);
+  }
+  el.append(...children.filter((c) => c != null && c !== false));
+  return el;
+}
+let toastTimer;
+function toast(message) {
+  $('toast').textContent = message;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    $('toast').textContent = '';
+  }, 6000);
+}
+function show(view) {
+  for (const el of document.querySelectorAll('main')) el.hidden = el.id !== `view-${view}`;
+  $('open-devices').hidden = view !== 'app';
+}
+const nameOf = (id) => hub.device(id)?.name;
+
+async function describeDevice() {
+  const ua = navigator.userAgent;
+  const data = await navigator.userAgentData?.getHighEntropyValues?.(['model']).catch(() => null);
+  const android = /Android/.test(ua);
+  const mobile = android || /iPhone|iPad/.test(ua) || (/Mac/.test(ua) && navigator.maxTouchPoints > 1);
+  const name =
+    data?.model ||
+    (android
+      ? /Mobile/.test(ua)
+        ? 'Android phone'
+        : 'Android tablet'
+      : /iPhone/.test(ua)
+        ? 'iPhone'
+        : mobile
+          ? 'iPad'
+          : /Mac/.test(ua)
+            ? 'Mac'
+            : /Windows/.test(ua)
+              ? 'Windows PC'
+              : /CrOS/.test(ua)
+                ? 'Chromebook'
+                : 'Linux PC');
+  return { name, kind: mobile ? 'mobile' : 'desktop' };
+}
+
+/* ---------- start ---------- */
+async function start() {
+  await readPairingLink();
+  if ('serviceWorker' in navigator)
+    navigator.serviceWorker.register('/sw.js', { type: 'module' }).catch((e) => console.warn('Service worker', e));
+
+  const params = new URLSearchParams(location.search);
+  if (location.search) history.replaceState(null, '', '/');
+  const error = params.get('error');
+  if (error) {
+    $('login-error').hidden = false;
+    $('login-error').textContent =
+      {
+        'not-allowed':
+          'That GitHub account is not on the list for this site. Add it to ALLOWED_GITHUB_LOGINS in wrangler.jsonc.',
+        setup: 'This site has no GitHub keys yet. Follow the setup steps in the README.',
+      }[error] || 'GitHub sign-in did not finish. Try again.';
+  }
+
+  let response;
+  try {
+    response = await fetch('/api/me');
+  } catch {
+    $('status').textContent = 'No internet. Ferry needs it to find your devices.';
+    addEventListener('online', () => location.reload(), { once: true });
+    return;
+  }
+  if (response.status === 401) return welcome();
+  if (!response.ok) {
+    $('status').textContent = 'Ferry is not answering. Reload the page to try again.';
+    return;
+  }
+  account = await response.json();
+  $('login').textContent = account.login;
+
+  ({ db, folder } = await openAccount(account.id));
+  await deviceDb.put('kv', account.id, 'account');
+  await dropForeignPush();
+  legacy = await unclaimedLegacy();
+  deviceId = await db.get('kv', 'deviceId');
+  if (!deviceId) {
+    deviceId = crypto.randomUUID();
+    await db.put('kv', deviceId, 'deviceId');
+  }
+  defaults = await describeDevice();
+  await loadSaved();
+
+  hub = new HubLink(account.id, deviceId, () => defaults);
+  hub.addEventListener('devices', render);
+  hub.addEventListener('ready', onReady);
+  hub.addEventListener('stopped', ({ detail }) => onStopped(detail));
+  hub.addEventListener('peer:items', onItems);
+  hub.addEventListener('peer:want', onWant);
+  hub.addEventListener('peer:got', onGot);
+  const share = params.get('share');
+  if (share === 'ready') sharing = params.get('batch');
+  await loadShares();
+  hub.start(chooseKeys);
+  setInterval(sweep, SWEEP_EVERY);
+
+  if (sharing) await sendSharedNow();
+  else if (share && share !== 'ready')
+    toast(
+      { full: 'There is not enough free space to take that file.', empty: 'There was nothing to send in that share.' }[
+        share
+      ] || 'That share did not arrive. Open Ferry once, then share the file again.',
+    );
+}
+
+async function welcome() {
+  await deviceDb.remove('kv', 'account');
+  const waiting = (await deviceDb.all('shared')).filter((s) => isFresh(s));
+  $('waiting-shares').hidden = !waiting.length;
+  $('waiting-shares').textContent =
+    `${countFiles(waiting.length)} shared to Ferry ${waiting.length === 1 ? 'is' : 'are'} waiting. Sign in to choose where to send ${waiting.length === 1 ? 'it' : 'them'}.`;
+  show('welcome');
+}
+
+/** A pairing link looks like https://site/#pair=CODE. The part after # is never sent to the server. */
+async function readPairingLink() {
+  const code = cleanCode(new URLSearchParams(location.hash.slice(1)).get('pair'));
+  if (!location.hash) return;
+  history.replaceState(null, '', location.pathname + location.search);
+  if (code) await deviceDb.put('kv', code, 'pendingCode');
+}
+addEventListener('hashchange', async () => {
+  await readPairingLink();
+  if (!$('view-pair').hidden) hub.retryState();
+});
+
+/** Work out which pairing code to use, given the fingerprint of the one already in use. */
+async function chooseKeys(keyId) {
+  if (await offerLegacy(keyId)) return null;
+  keys = await db.get('kv', 'keys');
+  if (keyId === null) {
+    if (!keys) {
+      keys = await keysFrom(newCode());
+      await db.put('kv', keys, 'keys');
+    }
+  } else if (keys?.id !== keyId) {
+    const code = await deviceDb.get('kv', 'pendingCode');
+    const linked = code && (await keysFrom(code));
+    if (linked?.id !== keyId) {
+      keys = null;
+      $('status').textContent = '';
+      show('pair');
+      return null;
+    }
+    keys = linked;
+    await db.put('kv', keys, 'keys');
+  }
+  await deviceDb.remove('kv', 'pendingCode');
+  return keys;
+}
+
+/** Version 1.0 didn't record whose files it kept. Hand them over only if this account's other devices use the
+    same pairing, and the user says they are theirs. Reloads the page and returns true when they do. */
+async function offerLegacy(keyId) {
+  if (!legacy) return false;
+  const old = legacy;
+  legacy = null; // ask once per visit
+  const oldKeys = await old.get('kv', 'keys');
+  if (!keyId || oldKeys?.id !== keyId || (await db.get('kv', 'legacyDeclined'))) return false;
+  if (
+    !confirm(
+      `This browser has files and a pairing from an earlier version of Ferry. Do they belong to ${account.login}? If you are not sure, choose Cancel.`,
+    )
+  ) {
+    await db.put('kv', true, 'legacyDeclined');
+    return false;
+  }
+  await claimLegacy(old, account.id);
+  location.reload();
+  return true;
+}
+
+async function onReady() {
+  show('app');
+  navigator.storage?.persist?.();
+  for (const peer of hub.others) if (peer.online) sendItems(peer.id, true);
+  syncPush();
+  render();
+}
+
+function onStopped(code) {
+  const [title, text, button] = {
+    [CLOSE.otherTab]: [
+      'Ferry is open in another tab',
+      'Only one tab at a time can send and receive on this device.',
+      'Use this tab',
+    ],
+    [CLOSE.pairingReset]: [
+      'Pairing was started again',
+      'Another device created a new pairing code. Pair this device with it to continue.',
+      'Pair this device',
+    ],
+    [CLOSE.removed]: [
+      'This device was removed',
+      'It was removed from your devices. You can add it back.',
+      'Add it back',
+    ],
+    [CLOSE.tooManyDevices]: ['Too many devices', 'Remove a device you no longer use, then try again.', 'Try again'],
+    [CLOSE.accountChanged]: [
+      'Your sign-in changed',
+      `This page was opened for ${account.login}, who is no longer signed in here. Reload to continue.`,
+      'Reload',
+    ],
+  }[code];
+  for (const controller of running.values()) controller.abort();
+  $('stopped-title').textContent = title;
+  $('stopped-text').textContent = text;
+  $('resume').textContent = button;
+  $('status').textContent = '';
+  if ($('devices').open) $('devices').close();
+  show('stopped');
+}
+$('resume').onclick = () => location.reload();
+
+$('pair-form').onsubmit = async (event) => {
+  event.preventDefault();
+  const problem = (text) => {
+    $('pair-error').hidden = !text;
+    $('pair-error').textContent = text;
+  };
+  const code = cleanCode($('pair-code').value);
+  if (!code) return problem('A pairing code has 26 letters and numbers. Check that you typed all of it.');
+  await deviceDb.put('kv', code, 'pendingCode');
+  problem('');
+  hub.retryState();
+  await wait(2500);
+  if (!$('view-pair').hidden) problem('That code does not match your other devices. Check it and try again.');
+};
+async function startAgain() {
+  if (!confirm('Create a new pairing code? Every other device will have to be paired again.')) return;
+  await db.remove('kv', 'keys');
+  await deviceDb.remove('kv', 'pendingCode');
+  hub.send({ type: 'reset' });
+  if (!$('view-app').hidden) setTimeout(() => location.reload(), 800);
+}
+$('reset').onclick = $('replace').onclick = startAgain;
+
+/* ---------- saved state ---------- */
+async function loadSaved() {
+  for (const item of await db.all('outbox'))
+    if (isFresh(item)) outbox.push(item);
+    else db.remove('outbox', item.id);
+  outbox.sort((a, b) => b.at - a.at); // newest first, as before the page closed
+  for (const entry of await db.all('inbox')) {
+    if (!isFresh(entry)) {
+      forget(entry);
+      continue;
+    }
+    if (entry.state !== 'saved') entry.state = 'paused';
+    inbox.set(entry.id, entry);
+  }
+  // Clear partial files nothing refers to any more.
+  try {
+    const dir = await openFolder(folder);
+    const wanted = new Set([...inbox.values()].map((e) => e.storeAs));
+    for await (const name of dir.keys()) if (!wanted.has(name)) dir.removeEntry(name).catch(() => {});
+  } catch {
+    /* no private storage yet */
+  }
+}
+async function forget(entry) {
+  inbox.delete(entry.id);
+  await db.remove('inbox', entry.id);
+  if (entry.storeAs) await removeFile(folder, entry.storeAs);
+}
+
+/** Drop what is older than a day while the page stays open. Transfers under way may finish first. */
+async function sweep() {
+  const old = outbox.filter((item) => !isFresh(item) && !hub.others.some((d) => isGiving(item, d.id)));
+  const oldEntries = [...inbox.values()].filter((entry) => !isFresh(entry) && !running.has(entry.id));
+  if (old.length) {
+    outbox = outbox.filter((item) => !old.includes(item));
+    shareOutbox();
+  }
+  for (const entry of oldEntries) await forget(entry);
+  for (const item of old) await dropCopies(item);
+  await loadShares();
+  if (old.length || oldEntries.length) render();
+}
+
+/* ---------- sending ---------- */
+const targetsOf = (item) => item.to ?? hub.others.map((d) => d.id);
+const isGiving = (item, peer) => giving.has(`${item.id}:${peer}`);
+
+/** Offer files to the chosen devices. Returns the new items, which can be fewer than asked for when the list is full. */
+async function sendFiles(files) {
+  files = [...files];
+  if (!files.length) return [];
+  await sweep();
+  const { accepted, refused } = takeWhatFits(files, outbox.length);
+  if (refused.length) {
+    const limit = `Ferry can hold ${MAX_ITEMS} files at a time. Remove some, or zip them together.`;
+    toast(accepted.length ? `Only ${countFiles(accepted.length)} of ${files.length} added. ${limit}` : limit);
+  }
+  if (!accepted.length) return [];
+  const to = target !== 'all' && hub.device(target) ? [target] : null;
+  const items = accepted.map((file) => ({
+    id: crypto.randomUUID(),
+    name: file.name.slice(0, 200),
+    size: file.size,
+    type: file.type,
+    at: Date.now(),
+    to,
+    got: [],
+    file,
+  }));
+  outbox.unshift(...items);
+  render();
+  shareOutbox();
+
+  const recipients = targetsOf(items[0]);
+  if (recipients.length) {
+    const size = items.reduce((n, i) => n + i.size, 0);
+    hub.notify(recipients, {
+      name: items[0].name.slice(0, MAX_NOTIFIED_NAME),
+      count: items.length,
+      size,
+      device: hub.me?.name || defaults.name,
+    });
+  } else if (!refused.length) toast('Add another device to receive this. Open Devices to get a pairing code.');
+
+  // Keep a copy so the offer survives closing the page. If there's no room, it lasts while the page is open.
+  for (const item of items) {
+    try {
+      await db.put('outbox', item);
+      if (!outbox.includes(item)) await db.remove('outbox', item.id);
+    } catch {
+      item.unsaved = true;
+    }
+  }
+  render();
+  return items;
+}
+
+/* Files from the share menu wait on this device until they are in the outbox. */
+async function loadShares() {
+  const all = (await deviceDb.all('shared')).sort(inShareOrder);
+  for (const share of all) if (!isFresh(share)) await deviceDb.remove('shared', share.id);
+  const taken = (share) => (sharing && share.batch === sharing) || outbox.some((item) => item.share === share.id);
+  shares = sharesToConfirm(all, account.id, { except: taken });
+  renderShares();
+}
+
+async function sendShares(list) {
+  const items = await sendFiles(list.map((s) => s.file));
+  // Items come back in the order given, so the first ones are those that were accepted.
+  for (const [i, item] of items.entries()) {
+    if (item.unsaved)
+      item.share = list[i].id; // no room for a second copy, so the first one has to stay
+    else await deviceDb.remove('shared', list[i].id);
+  }
+}
+
+/** Shared while signed in: the user has just picked Ferry, so send it without asking again. */
+async function sendSharedNow() {
+  if (!hub.online) await new Promise((resolve) => hub.addEventListener('ready', resolve, { once: true }));
+  const batch = (await deviceDb.all('shared'))
+    .sort(inShareOrder)
+    .filter((s) => s.batch === sharing && s.account === account.id);
+  await sendShares(batch);
+  sharing = null;
+  await loadShares(); // whatever didn't fit now waits in plain sight
+}
+
+function renderShares() {
+  $('shares').hidden = !shares.length;
+  if (!shares.length) return;
+  const names = shares.slice(0, 3).map((s) => cleanFileName(s.file.name));
+  if (shares.length > 3) names.push(`${shares.length - 3} more`);
+  $('shares-text').textContent = `Shared to Ferry, not sent yet: ${listNames(names)}`;
+  $('send-shares').textContent = `Send to ${(target !== 'all' && nameOf(target)) || 'all devices'}`;
+}
+$('send-shares').onclick = async () => {
+  $('send-shares').disabled = true;
+  try {
+    await sendShares(shares);
+    await loadShares();
+  } finally {
+    $('send-shares').disabled = false;
+  }
+};
+$('drop-shares').onclick = async () => {
+  for (const share of shares) await deviceDb.remove('shared', share.id);
+  await loadShares();
+};
+
+function sendItems(peer, ask = false) {
+  const items = offersFor(outbox, peer, { isMoving: (item) => isGiving(item, peer) });
+  return hub.signal(peer, { t: 'items', items, ask });
+}
+const shareOutbox = () => {
+  for (const peer of hub.others) if (peer.online) sendItems(peer.id);
+};
+
+async function onWant({ detail: request }) {
+  const item = findOffer(outbox, request.item, request.from);
+  if (!item) return hub.signal(request.from, { t: 'no', sid: request.sid, reason: 'gone' });
+  const key = `${item.id}:${request.from}`;
+  const turn = Symbol();
+  giving.set(key, { have: 0, turn });
+  render();
+  try {
+    await give({
+      hub,
+      request,
+      file: item.file,
+      onProgress: (have) => {
+        if (giving.get(key)?.turn === turn) {
+          giving.get(key).have = have;
+          progress(key, have, item.size);
+        }
+      },
+    });
+  } catch (error) {
+    console.info('Sending stopped:', error.code);
+  }
+  if (giving.get(key)?.turn === turn) giving.delete(key);
+  await sweep();
+  render();
+}
+
+function onGot({ detail: { from, item: id } }) {
+  const item = outbox.find((i) => i.id === id);
+  if (!item || item.got.includes(from)) return;
+  item.got.push(from);
+  if (!item.unsaved) db.put('outbox', item).catch(() => {});
+  toast(`${nameOf(from) || 'Your device'} has ${item.name}`);
+  render();
+}
+
+async function removeSent(item) {
+  outbox = outbox.filter((i) => i !== item);
+  render();
+  shareOutbox();
+  await dropCopies(item);
+}
+async function dropCopies(item) {
+  await db.remove('outbox', item.id);
+  if (item.share) await deviceDb.remove('shared', item.share);
+}
+
+/* ---------- receiving ---------- */
+function onItems({ detail: { from, items, ask } }) {
+  const now = new Set();
+  let added = 0;
+  for (const item of readOffers(items)) {
+    const id = `${from}:${item.id}`;
+    now.add(id);
+    const entry = inbox.get(id);
+    if (!entry) {
+      inbox.set(id, { id, peer: from, from: nameOf(from), item, state: 'offered', have: 0, at: Date.now() });
+      added++;
+    } else if (entry.state === 'saved')
+      hub.signal(from, { t: 'got', item: item.id }); // they missed our confirmation
+    else if (entry.state === 'paused') download(entry);
+  }
+  // Withdrawn by the sender.
+  for (const entry of [...inbox.values()])
+    if (entry.peer === from && !now.has(entry.id) && entry.state !== 'saved') {
+      running.get(entry.id)?.abort();
+      forget(entry);
+    }
+  if (added) toast(added === 1 ? `New file from ${nameOf(from)}` : `${added} new files from ${nameOf(from)}`);
+  if (ask) sendItems(from);
+  render();
+}
+
+// One download at a time gives each the full speed of the connection.
+let line = Promise.resolve();
+function download(entry) {
+  if (running.has(entry.id)) return;
+  const controller = new AbortController();
+  running.set(entry.id, controller);
+  entry.state = 'queued';
+  entry.problem = null;
+  entry.storeAs ??= crypto.randomUUID();
+  render();
+  line = line
+    .then(() => fetchEntry(entry, controller.signal))
+    .catch((e) => console.warn(e))
+    .finally(() => {
+      running.delete(entry.id);
+      render();
+    });
+}
+
+async function fetchEntry(entry, signal) {
+  const PROBLEMS = {
+    blocked: "Couldn't reach the other device. See “Devices can't connect?” below.",
+    lost: 'The connection kept dropping. What has arrived is kept.',
+    full: 'Not enough free space on this device.',
+    disk: "This browser couldn't save the file. Private windows don't allow it.",
+    changed: 'The file was changed or moved on the other device. Send it again.',
+    gone: 'The other device no longer offers this file.',
+  };
+  let tries = 0;
+  while (!signal.aborted) {
+    if (!hub.device(entry.peer)?.online) {
+      entry.state = 'paused';
+      return;
+    } // onItems resumes it
+    entry.state = 'moving';
+    render();
+    const { file, ...saved } = entry;
+    await db.put('inbox', saved);
+    const before = entry.have;
+    try {
+      await receive({
+        hub,
+        peer: entry.peer,
+        item: entry.item,
+        folder,
+        storeAs: entry.storeAs,
+        signal,
+        onProgress: (have) => {
+          entry.have = have;
+          progress(entry.id, have, entry.item.size);
+        },
+      });
+      entry.state = 'saved';
+      await db.put('inbox', { ...saved, state: 'saved', have: entry.have });
+      hub.signal(entry.peer, { t: 'got', item: entry.item.id });
+      render();
+      return save(entry);
+    } catch (error) {
+      if (error.code === 'cancelled') return;
+      if (error.code !== 'lost' && error.code !== 'blocked') {
+        entry.state = 'failed';
+        entry.problem = PROBLEMS[error.code] || PROBLEMS.lost;
+        if (error.code === 'changed') await discardPart(entry);
+        return;
+      }
+      tries = entry.have > before ? 0 : tries + 1;
+      if (tries >= (error.code === 'blocked' ? 2 : 3)) {
+        entry.state = 'failed';
+        entry.problem = PROBLEMS[error.code];
+        if (error.code === 'blocked') $('trouble').open = true;
+        return;
+      }
+      entry.state = 'retrying';
+      render();
+      await wait(1000 * 2 ** tries);
+    }
+  }
+}
+async function discardPart(entry) {
+  await removeFile(folder, entry.storeAs);
+  entry.have = 0;
+  entry.storeAs = crypto.randomUUID();
+}
+
+/** Hand the finished file to the browser's normal downloads. */
+async function save(entry) {
+  try {
+    const stored = await (await (await openFolder(folder)).getFileHandle(entry.storeAs)).getFile();
+    const url = URL.createObjectURL(
+      new File([stored], entry.item.name, { type: entry.item.type || 'application/octet-stream' }),
+    );
+    const link = h('a', { href: url, download: entry.item.name });
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10 * 60_000);
+  } catch {
+    toast(`${entry.item.name} is no longer stored here. Ask for it again.`);
+    forget(entry);
+    render();
+  }
+}
+
+function cancel(entry) {
+  const wasOffered = hub.device(entry.peer)?.online && entry.state !== 'saved';
+  running.get(entry.id)?.abort();
+  const { id, peer, from, item } = entry;
+  setTimeout(
+    () =>
+      forget(entry).then(() => {
+        if (wasOffered) inbox.set(id, { id, peer, from, item, state: 'offered', have: 0, at: Date.now() });
+        render();
+      }),
+    300,
+  );
+}
+
+/* ---------- drawing ---------- */
+const progressNodes = new Map();
+function progress(key, have, size) {
+  const node = progressNodes.get(key);
+  if (!node) return;
+  const part = size ? have / size : 0;
+  node.line.style.width = `${part * 100}%`;
+  node.boat.style.left = `calc((100% - 30px) * ${part})`;
+  node.route.setAttribute('aria-valuenow', Math.round(part * 100));
+  node.text.textContent = `${formatSize(have)} of ${formatSize(size)}${node.speed(have)}`;
+}
+/** Average over the last few seconds, so the number is readable. */
+function speedometer() {
+  const seen = [];
+  return (have) => {
+    const now = performance.now();
+    seen.push([now, have]);
+    while (seen.length > 2 && now - seen[0][0] > 4000) seen.shift();
+    const [t, b] = seen[0];
+    return now - t > 700 ? `, ${formatSize(Math.max(0, (have - b) / ((now - t) / 1000)))}/s` : '';
+  };
+}
+function crossing(key, from, to, have, size, text) {
+  const line = h('i'),
+    boat = h('b');
+  const route = h(
+    'div',
+    {
+      class: 'route',
+      role: 'progressbar',
+      'aria-label': `From ${from} to ${to}`,
+      'aria-valuemin': 0,
+      'aria-valuemax': 100,
+    },
+    line,
+    boat,
+  );
+  const speed = progressNodes.get(key)?.speed ?? speedometer();
+  fresh.set(key, { line, boat, route, text, speed });
+  queueMicrotask(() => progress(key, have, size));
+  return h('div', { class: 'crossing' }, h('span', {}, from), route, h('span', {}, to));
+}
+let fresh = new Map();
+
+function render() {
+  if (!hub || $('view-app').hidden) return;
+  fresh = new Map();
+  const others = hub.others;
+  const here = hub.me?.name || defaults.name;
+  const online = others.filter((d) => d.online);
+  $('status').textContent = !hub.online
+    ? 'Reconnecting…'
+    : online.length
+      ? `${listNames(online.map((d) => d.name))} connected`
+      : others.length
+        ? 'No other device is open'
+        : 'No other devices yet';
+
+  /* targets */
+  if (target !== 'all' && !hub.device(target)) target = 'all';
+  const focused = document.activeElement?.name === 'target' ? document.activeElement.value : null;
+  $('targets').hidden = !others.length;
+  $('target-list').replaceChildren(
+    ...[{ id: 'all', name: 'All devices' }, ...others].map((d) =>
+      h(
+        'label',
+        { class: 'target' },
+        h('input', {
+          type: 'radio',
+          name: 'target',
+          value: d.id,
+          checked: d.id === target,
+          onchange: () => {
+            target = d.id;
+            render();
+          },
+        }),
+        d.id !== 'all' &&
+          h('span', { class: `lamp${d.online ? ' on' : ''}`, title: d.online ? 'Open now' : 'Not open' }),
+        d.name,
+      ),
+    ),
+  );
+  if (focused) document.querySelector(`#target-list input[value="${CSS.escape(focused)}"]`)?.focus();
+
+  /* sent */
+  $('sent').replaceChildren(
+    ...outbox.map((item) => {
+      const moving = others.filter((d) => giving.has(`${item.id}:${d.id}`));
+      const got = item.got.map((id) => nameOf(id) || 'a removed device');
+      const waiting = targetsOf(item).filter((id) => !item.got.includes(id) && !moving.some((m) => m.id === id));
+      const text = h('span', {});
+      const parts = [formatSize(item.size)];
+      if (got.length) parts.push(`delivered to ${listNames(got)}`);
+      if (waiting.length) parts.push(`waiting for ${listNames(waiting.map((id) => nameOf(id) || 'a removed device'))}`);
+      return h(
+        'li',
+        {},
+        h('p', { class: 'name' }, item.name),
+        h('p', { class: 'detail' }, moving.length ? text : parts.join(', ')),
+        h(
+          'div',
+          { class: 'buttons' },
+          h(
+            'button',
+            { class: 'plain', onclick: () => removeSent(item), 'aria-label': `Remove ${item.name}` },
+            'Remove',
+          ),
+        ),
+        ...moving.map((d) =>
+          crossing(`${item.id}:${d.id}`, here, d.name, giving.get(`${item.id}:${d.id}`).have, item.size, text),
+        ),
+      );
+    }),
+  );
+  const pending = outbox.filter((i) => targetsOf(i).some((id) => !i.got.includes(id)));
+  $('keep-open').hidden = !pending.length;
+  $('keep-open').textContent = pending.some((i) => i.unsaved)
+    ? 'Keep this page open until your other device has the file. There was no room to keep a copy.'
+    : 'Keep Ferry open here until your other device has the file.';
+
+  /* arrivals */
+  const entries = [...inbox.values()].sort((a, b) => b.at - a.at);
+  $('view-app').classList.toggle('has-arrivals', entries.length > 0);
+  $('no-arrivals').hidden = entries.length > 0;
+  $('no-arrivals').textContent = others.length
+    ? 'Files you send from your other devices appear here.'
+    : 'Add your phone or tablet first: open Devices, then Show pairing code.';
+  const offered = entries.filter((e) => e.state === 'offered' && hub.device(e.peer)?.online);
+  $('download-all').hidden = offered.length < 2;
+  $('download-all').onclick = () => offered.forEach(download);
+  $('arrivals').replaceChildren(
+    ...entries.map((entry) => {
+      const { item, state } = entry;
+      const from = nameOf(entry.peer) || entry.from || 'removed device';
+      const away = !hub.device(entry.peer)?.online;
+      const text = h('p', { class: 'detail' });
+      const main = (label, action) =>
+        h('button', { class: 'button', onclick: action, 'aria-label': `${label} ${item.name}` }, label);
+      const plain = (label, action) =>
+        h('button', { class: 'plain', onclick: action, 'aria-label': `${label} ${item.name}` }, label);
+      let buttons = [],
+        route = null;
+      const facts = `${formatSize(item.size)} from ${from}`;
+      if (state === 'offered') {
+        text.textContent = away ? `${facts}. Open Ferry there to download.` : facts;
+        if (!away) buttons = [main('Download', () => download(entry))];
+      }
+      if (state === 'queued') {
+        text.textContent = `${facts}, next in line`;
+        buttons = [plain('Cancel', () => cancel(entry))];
+      }
+      if (state === 'moving') {
+        route = crossing(entry.id, from, here, entry.have, item.size, text);
+        buttons = [plain('Cancel', () => cancel(entry))];
+      }
+      if (state === 'retrying') {
+        text.textContent = `Reconnecting to ${from}…`;
+        buttons = [plain('Cancel', () => cancel(entry))];
+      }
+      if (state === 'paused') {
+        text.textContent = `Paused at ${formatSize(entry.have)} of ${formatSize(item.size)}. Continues when ${from} is open.`;
+        buttons = [plain('Cancel', () => cancel(entry))];
+      }
+      if (state === 'failed') {
+        text.textContent = entry.problem;
+        text.classList.add('problem');
+        buttons = [main('Try again', () => download(entry)), plain('Cancel', () => cancel(entry))];
+      }
+      if (state === 'saved') {
+        text.textContent = `${facts}, in your downloads`;
+        buttons = [plain('Save again', () => save(entry)), plain('Clear', () => forget(entry).then(render))];
+      }
+      return h(
+        'li',
+        { class: buttons.length > 1 ? 'two' : '' },
+        h('p', { class: 'name' }, item.name),
+        text,
+        h('div', { class: 'buttons' }, ...buttons),
+        route,
+      );
+    }),
+  );
+
+  progressNodes.clear();
+  for (const [k, v] of fresh) progressNodes.set(k, v);
+  renderShares();
+  renderDevices();
+  renderTips();
+  keepAwake(pending.length > 0 || running.size > 0);
+}
+
+/* A phone that goes to sleep drops the connection, so hold the screen on while something is under way. */
+let lock;
+async function keepAwake(on) {
+  if (!on) {
+    lock?.release().catch(() => {});
+    lock = null;
+    return;
+  }
+  if (lock || document.hidden || !navigator.wakeLock) return;
+  lock = 'asking';
+  try {
+    lock = await navigator.wakeLock.request('screen');
+    lock.addEventListener('release', () => {
+      lock = null;
+    });
+  } catch {
+    lock = null;
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && hub) sweep().then(render);
+});
+addEventListener('beforeunload', (event) => {
+  if (giving.size || [...inbox.values()].some((e) => e.state === 'moving')) event.preventDefault();
+});
+
+/* ---------- devices dialog ---------- */
+function renderDevices() {
+  $('device-list').replaceChildren(
+    ...[...hub.devices]
+      .sort((a, b) => (b.id === deviceId) - (a.id === deviceId))
+      .map((d) =>
+        h(
+          'li',
+          {},
+          h('span', { class: `lamp${d.online ? ' on' : ''}` }),
+          h(
+            'div',
+            {},
+            h('strong', {}, d.name),
+            h(
+              'small',
+              {},
+              d.id === deviceId
+                ? 'This device'
+                : d.online
+                  ? 'Open now'
+                  : d.push
+                    ? 'Closed, gets notifications'
+                    : 'Closed, no notifications',
+            ),
+          ),
+          d.id !== deviceId &&
+            h(
+              'button',
+              {
+                class: 'plain',
+                'aria-label': `Remove ${d.name}`,
+                onclick: () => {
+                  if (confirm(`Remove ${d.name}?`)) hub.send({ type: 'forget', id: d.id });
+                },
+              },
+              'Remove',
+            ),
+        ),
+      ),
+  );
+  const denied = globalThis.Notification?.permission === 'denied';
+  $('push-toggle').hidden = !pushPossible() || denied;
+  $('push-toggle').textContent = hub.me?.push ? 'Turn off notifications' : 'Turn on notifications';
+}
+$('open-devices').onclick = () => {
+  $('code-panel').hidden = true;
+  $('show-code').hidden = false;
+  $('devices').showModal();
+};
+$('close-devices').onclick = () => $('devices').close();
+$('rename').onclick = () => {
+  const name = prompt('Name for this device', hub.me?.name || defaults.name);
+  if (name?.trim()) hub.send({ type: 'rename', name });
+};
+$('show-code').onclick = () => {
+  const qr = globalThis.qrcode(0, 'M');
+  qr.addData(`${location.origin}/#pair=${keys.code}`);
+  qr.make();
+  $('qr').src = qr.createDataURL(6, 24);
+  $('site').textContent = location.host;
+  $('code').textContent = keys.code.match(/.{1,4}/g).join(' ');
+  $('show-code').hidden = true;
+  $('code-panel').hidden = false;
+};
+$('logout').onclick = async () => {
+  await releasePush();
+  const response = await fetch('/auth/logout', { method: 'POST' }).catch(() => null);
+  if (!response?.ok) return toast('Could not sign out. Check your internet connection and try again.');
+  await deviceDb.remove('kv', 'account');
+  location.reload();
+};
+
+/* ---------- notifications and install ---------- */
+const pushPossible = () => !!account?.vapidPublicKey && 'PushManager' in window && 'Notification' in window;
+let installPrompt,
+  dismissed = new Set();
+addEventListener('beforeinstallprompt', (event) => {
+  event.preventDefault();
+  installPrompt = event;
+  render();
+});
+addEventListener('appinstalled', () => {
+  installPrompt = null;
+  render();
+});
+
+function renderTips() {
+  const tips = [];
+  const tip = (id, text, label, action) => {
+    if (!dismissed.has(id))
+      tips.push(
+        h(
+          'div',
+          { class: 'tip' },
+          h('p', {}, text),
+          h('button', { class: 'plain', onclick: action }, label),
+          h(
+            'button',
+            {
+              class: 'link',
+              onclick: () => {
+                dismissed.add(id);
+                render();
+              },
+            },
+            'Not now',
+          ),
+        ),
+      );
+  };
+  if (installPrompt)
+    tip(
+      'install',
+      defaults.kind === 'mobile'
+        ? "Install Ferry to see it in your phone's share menu."
+        : 'Install Ferry to open it like any other app.',
+      'Install',
+      async () => {
+        installPrompt.prompt();
+        await installPrompt.userChoice;
+        installPrompt = null;
+        render();
+      },
+    );
+  if (pushPossible() && Notification.permission === 'default')
+    tip('push', 'Get a notification when a file is ready and Ferry is closed.', 'Turn on notifications', turnPushOn);
+  // One at a time, so they never push the files off the screen.
+  $('tips').replaceChildren(...tips.slice(0, 1));
+  $('tips').hidden = !tips.length;
+}
+
+async function subscribe() {
+  const { pushManager } = await navigator.serviceWorker.ready;
+  const options = { userVisibleOnly: true, applicationServerKey: fromBase64Url(account.vapidPublicKey) };
+  let sub;
+  try {
+    sub = await pushManager.subscribe(options);
+  } catch (error) {
+    if (error.name !== 'InvalidStateError') throw error; // made with an older server key: replace it
+    await (await pushManager.getSubscription())?.unsubscribe();
+    sub = await pushManager.subscribe(options);
+  }
+  await deviceDb.put('kv', account.id, 'pushOwner');
+  hub.send({ type: 'push', subscription: sub.toJSON() });
+}
+async function turnPushOn() {
+  if ((await Notification.requestPermission()) !== 'granted') {
+    toast('Notifications are blocked. You can allow them in the browser settings for this site.');
+    return render();
+  }
+  await db.remove('kv', 'pushOff');
+  try {
+    await subscribe();
+    toast('Notifications are on');
+  } catch (e) {
+    console.warn(e);
+    toast("This browser couldn't turn on notifications.");
+  }
+  render();
+}
+async function turnPushOff() {
+  await db.put('kv', true, 'pushOff');
+  await releasePush();
+}
+/** Stop push for this account here, without changing what the user chose. */
+async function releasePush() {
+  hub.send({ type: 'push', subscription: null });
+  await unsubscribe();
+}
+/** A browser has one push address. If another account used it last, drop it so its news stops coming here. */
+async function dropForeignPush() {
+  const owner = await deviceDb.get('kv', 'pushOwner');
+  if (owner !== undefined && owner !== account.id) await unsubscribe();
+}
+async function unsubscribe() {
+  await deviceDb.remove('kv', 'pushOwner');
+  const registration = await navigator.serviceWorker?.getRegistration();
+  await (await registration?.pushManager?.getSubscription())?.unsubscribe();
+}
+async function syncPush() {
+  if (pushPossible() && Notification.permission === 'granted' && !(await db.get('kv', 'pushOff')))
+    subscribe().catch((e) => console.warn('Push', e));
+}
+$('push-toggle').onclick = () =>
+  hub.me?.push ? turnPushOff().then(() => toast('Notifications are off')) : turnPushOn();
+
+/* Browsers only reveal local addresses to pages that may use the microphone. We never read any sound. */
+$('local-access').onclick = async () => {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    for (const track of stream.getTracks()) track.stop();
+    toast('Local connections allowed. Do the same on the other device, then try again.');
+  } catch {
+    toast('Not allowed. You can change this in the browser settings for this site.');
+  }
+};
+
+/* ---------- choosing, dropping and pasting files ---------- */
+const canSend = () => hub && !$('view-app').hidden;
+$('picker').onchange = async () => {
+  const files = [...$('picker').files];
+  $('picker').value = '';
+  await sendFiles(files);
+};
+let depth = 0;
+const hasFiles = (event) => canSend() && event.dataTransfer?.types.includes('Files');
+addEventListener('dragenter', (event) => {
+  if (hasFiles(event)) {
+    event.preventDefault();
+    depth++;
+    $('veil').hidden = false;
+  }
+});
+addEventListener('dragleave', () => {
+  if (depth && !--depth) $('veil').hidden = true;
+});
+addEventListener('dragover', (event) => {
+  if (event.dataTransfer?.types.includes('Files')) {
+    event.preventDefault();
+    event.dataTransfer.dropEffect = canSend() ? 'copy' : 'none';
+  }
+});
+addEventListener('drop', (event) => {
+  if (!event.dataTransfer?.types.includes('Files')) return;
+  event.preventDefault();
+  depth = 0;
+  $('veil').hidden = true;
+  if (!canSend()) return;
+  const folders = new Set(
+    [...event.dataTransfer.items]
+      .map((i) => i.webkitGetAsEntry?.())
+      .filter((e) => e?.isDirectory)
+      .map((e) => e.name),
+  );
+  if (folders.size) toast('Folders have to be zipped before you can send them.');
+  sendFiles([...event.dataTransfer.files].filter((f) => !(folders.has(f.name) && !f.type)));
+});
+addEventListener('paste', (event) => {
+  if (canSend() && event.clipboardData?.files.length) sendFiles(event.clipboardData.files);
+});
+
+start();
