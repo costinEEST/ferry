@@ -134,4 +134,7 @@ test('a list in parts is used only when all of it has arrived', () => {
     ['0', 2],
   ])
     assert.equal(send('a', 'bad', part, parts, []), null);
+  for (const list of [undefined, null, '', 7, {}, 'x'.repeat(65)])
+    assert.equal(send('nobody-yet', list, 0, 2, []), null, 'a part without a list ID is ignored');
+  assert.equal(unfinished.has('nobody-yet'), false);
 });

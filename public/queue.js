@@ -63,10 +63,11 @@ export function joinOffers(unfinished, { from, items, list, part, parts = 1 }) {
     unfinished.delete(from);
     return items;
   }
+  if (typeof list !== 'string' || !list || list.length > 64) return null;
   if (!Number.isInteger(parts) || parts < 1 || parts > MAX_ITEMS) return null;
   if (!Number.isInteger(part) || part < 0 || part >= parts || !Array.isArray(items)) return null;
   let waiting = unfinished.get(from);
-  if (waiting?.list !== list || waiting.parts !== parts) {
+  if (!waiting || waiting.list !== list || waiting.parts !== parts) {
     waiting = { list, parts, got: new Map() }; // a newer list replaces one that never arrived in full
     unfinished.set(from, waiting);
   }
