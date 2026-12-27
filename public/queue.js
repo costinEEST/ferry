@@ -8,7 +8,6 @@ import {
   TEXT_KIND,
   TEXT_NAME,
 } from './constants.js';
-import { isText } from './text.js';
 import { cleanFileName, toBytes } from './utils.js';
 
 export const isFresh = ({ at }, now = Date.now()) => now - at < OFFER_LIFETIME;
@@ -19,7 +18,7 @@ export function takeWhatFits(things, held, max = MAX_ITEMS) {
   let room = Math.max(0, max - held);
   const taken = new Set();
   for (const group of Map.groupBy(things, (thing) => thing.batch).values()) {
-    const captions = group[0].batch === undefined ? [] : group.filter(isText);
+    const captions = group[0].batch === undefined ? [] : group.filter((thing) => thing.caption);
     const files = group.filter((thing) => !captions.includes(thing));
     const hasCaption = captions.length > 0 && files.length > 0;
     let some = group.slice(0, room);
@@ -92,7 +91,11 @@ export const readOffers = (items) =>
       // what it would be saved as.
       const isWords = raw.kind === TEXT_KIND && raw.size > 0 && raw.size <= MAX_TEXT;
       const isInBatch =
-        typeof raw.batch === 'string' && raw.batch && raw.batch.length <= 64 && Number.isSafeInteger(raw.n);
+        typeof raw.batch === 'string' &&
+        raw.batch &&
+        raw.batch.length <= 64 &&
+        Number.isSafeInteger(raw.n) &&
+        raw.n >= 0;
       return {
         id: raw.id,
         name: isWords ? TEXT_NAME : cleanFileName(raw.name),

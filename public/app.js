@@ -34,7 +34,6 @@ import {
   openFolder,
   removeFile,
   removeShare,
-  shareChoice,
   unclaimedLegacy,
   waitingShares,
 } from './store.js';
@@ -51,6 +50,7 @@ let shares = []; // files from the share menu that wait for the user's go-ahead
 let sharing = null; // the batch that is being sent right now, without asking
 const EVERYONE = { id: null, name: 'all devices' };
 let target = EVERYONE; // where new files go: everyone, one device { id, name }, or null when the user has to choose again
+let wasKnown = false; // have we had the list of devices?
 let isChosen = false; // did the user pick the target on this page? If not, it follows what waits
 let lostTarget = ''; // name of the chosen device that was removed
 let hideWords = false; // show "Text" instead of the first words of what was sent
@@ -453,30 +453,42 @@ const targetsOf = (item) => item.to ?? hub.others.map((d) => d.id);
 const isGiving = (item, peer) => giving.has(`${item.id}:${peer}`);
 
 /** Until the user picks a target on this page, it follows what waits: that may go to one device only, or nowhere
-    without asking. Never widen the choice to everyone because a device was removed. */
+    without asking. A change that the user didn't make only ever takes devices away. It never adds any, also not when
+    what waited is gone: someone may be about to press a button that said "Send to Tablet". */
 function settleTarget() {
-  if (!isChosen) {
-    const { to, lost = '' } = destinationOf(shares, (id) => hub.device(id));
-    target = to === 'all' ? EVERYONE : to === 'ask' ? null : to;
-    lostTarget = hub.devices.length ? lost : ''; // before the first connection we don't know who is there
-  } else if (target?.id) {
+  if (target?.id) {
     const chosen = hub.device(target.id);
     if (!chosen) lostTarget = target.name;
     target = chosen ? { id: chosen.id, name: chosen.name } : null;
   }
+  const isKnown = hub.devices.length > 0; // before the first connection we don't know who is there
+  if (!isChosen && shares.length) {
+    const { to, lost = '' } = destinationOf(shares, (id) => hub.device(id));
+    if (to === 'ask') {
+      if (target) lostTarget = '';
+      if (isKnown && lost) lostTarget = lost;
+      target = null;
+    } else if (to !== 'all') {
+      const isNarrower = target ? !target.id || target.id === to.id : !wasKnown;
+      target = isNarrower ? to : null;
+    }
+  }
+  wasKnown ||= isKnown;
 }
 const canReach = (to) => !!to && (to.id === null || !!hub.device(to.id));
 const askWhere = (to, things) =>
   toast(`${to ? `${to.name} was removed, so nothing was sent. ` : ''}Choose where to send ${countThings(things)}.`);
 
-function sendFiles(files) {
+function sendFiles(files, to) {
   const batch = crypto.randomUUID();
-  return sendThings([...files].map((file, n) => ({ file, batch, n })));
+  return sendThings(
+    [...files].map((file, n) => ({ file, batch, n })),
+    to,
+  );
 }
-/** What the user picked, dropped, pasted or typed, as { file, kind, label }. It goes where the user had chosen at
-    that moment, or nowhere. Returns what the list had no room for. */
-async function sendThings(things) {
-  const to = target;
+/** What the user picked, dropped or pasted, as { file, kind, label }. It goes `to` what the page showed when the user
+    began, or nowhere. Returns what the list had no room for. */
+async function sendThings(things, to) {
   if (!things.length) return [];
   await sweep();
   if (ended || !canReach(to)) {
@@ -490,7 +502,7 @@ async function sendThings(things) {
 /** What was pasted exists nowhere else on the page, so it waits when the list is full. */
 async function sendPasted(text) {
   const to = target;
-  const refused = await sendThings([text]);
+  const refused = await sendThings([text], to);
   if (!refused.length) return;
   await hold(refused, to);
   toast('The list is full, so your text waits under “Not sent yet”. Remove something, then send it.');
@@ -554,9 +566,10 @@ async function offer(things, to) {
 
 /* Files from the share menu wait on this device until they are in the outbox. */
 async function allWaiting() {
-  const choice = await shareChoice(db); // for what was shared while signed out
+  // Shared while signed out, or by an older version: nobody has said where it may go. A setting that was made for
+  // something else, or later, doesn't say so either.
   return [...(await waitingShares()), ...unstored]
-    .map((share) => ({ ...share, to: share.to ?? choice }))
+    .map((share) => ({ ...share, to: share.to ?? 'ask' }))
     .sort(inShareOrder);
 }
 async function loadShares() {
@@ -959,6 +972,7 @@ function render() {
 
   /* targets */
   settleTarget();
+  if ($('text-dialog').open) showTextTarget();
   $('target-lost').hidden = !!target;
   const lostText = target ? '' : `${lostTarget ? `${lostTarget} was removed. ` : ''}Choose where to send.`;
   if ($('target-lost').textContent !== lostText) $('target-lost').textContent = lostText;
@@ -1428,16 +1442,28 @@ $('local-access').onclick = async () => {
 
 /* ---------- choosing, dropping and pasting files ---------- */
 const canSend = () => hub && !$('view-app').hidden;
+// The page can change while the system's window is open, so keep what it showed before that.
+let pickedFor;
+$('picker').onclick = () => {
+  pickedFor = target;
+};
+$('picker').oncancel = () => {
+  pickedFor = undefined;
+};
 $('picker').onchange = async () => {
+  const to = pickedFor === undefined ? target : pickedFor;
+  pickedFor = undefined;
   const files = [...$('picker').files];
   $('picker').value = '';
-  await sendFiles(files);
+  await sendFiles(files, to);
 };
 let depth = 0;
+let dropTo = null; // the same for a drag: what the page showed when it came in
 const hasFiles = (event) => canSend() && event.dataTransfer?.types.includes('Files');
 addEventListener('dragenter', (event) => {
   if (hasFiles(event)) {
     event.preventDefault();
+    if (!depth) dropTo = target;
     depth++;
     $('veil').hidden = false;
   }
@@ -1454,6 +1480,7 @@ addEventListener('dragover', (event) => {
 addEventListener('drop', (event) => {
   if (!event.dataTransfer?.types.includes('Files')) return;
   event.preventDefault();
+  const to = depth ? dropTo : target;
   depth = 0;
   $('veil').hidden = true;
   if (!canSend()) return;
@@ -1464,7 +1491,10 @@ addEventListener('drop', (event) => {
       .map((e) => e.name),
   );
   if (folders.size) toast('Folders have to be zipped before you can send them.');
-  sendFiles([...event.dataTransfer.files].filter((f) => !(folders.has(f.name) && !f.type)));
+  sendFiles(
+    [...event.dataTransfer.files].filter((f) => !(folders.has(f.name) && !f.type)),
+    to,
+  );
 });
 addEventListener('paste', (event) => {
   // In a field or a dialog, pasting does what it always does.
@@ -1472,20 +1502,34 @@ addEventListener('paste', (event) => {
   if (!canSend() || isTyping || document.querySelector('dialog[open]')) return;
   const { files } = event.clipboardData;
   // Copying a file also puts its name on the clipboard as text, so files come first.
-  if (files.length) return sendFiles(files);
+  if (files.length) return sendFiles(files, target);
   const text = textToSend(event.clipboardData.getData('text/plain'));
   if (text) sendPasted(text);
 });
 
 /* ---------- typing a text ---------- */
+let textTo = null; // where the text goes: what the page showed when the window was opened, whatever happens behind it
+let sendingText = false;
+/** The button names where the text really goes. When that device is gone, the user has to choose again. */
+function showTextTarget() {
+  const canSendIt = canReach(textTo);
+  if (canSendIt && textTo.id) textTo = { id: textTo.id, name: hub.device(textTo.id).name };
+  const label = canSendIt ? `Send to ${textTo.name}` : 'Choose where to send first';
+  if ($('send-text').textContent !== label) $('send-text').textContent = label;
+  $('send-text').disabled = sendingText || !canSendIt;
+  if (canSendIt) return;
+  const problem = `${textTo ? `${textTo.name} was removed. ` : ''}Close this window and choose where to send. Your text stays here.`;
+  if ($('text-error').textContent !== problem) $('text-error').textContent = problem;
+}
 $('open-text').onclick = () => {
   $('text-error').textContent = '';
-  $('send-text').textContent = target ? `Send to ${target.name}` : 'Send';
+  textTo = target;
+  showTextTarget();
   $('text-dialog').showModal();
 };
 $('close-text').onclick = () => $('text-dialog').close(); // what was typed stays for next time
 $('text').oninput = () => {
-  $('text-error').textContent = '';
+  if (canReach(textTo)) $('text-error').textContent = '';
 };
 $('text').onkeydown = (event) => {
   if (event.key !== 'Enter' || !(event.ctrlKey || event.metaKey) || event.isComposing) return;
@@ -1494,15 +1538,19 @@ $('text').onkeydown = (event) => {
 };
 $('text-form').onsubmit = async (event) => {
   event.preventDefault();
+  if (sendingText || !canReach(textTo)) return; // the keyboard gets here also when the button is off
   const text = textToSend($('text').value);
   if (!text) {
     $('text-error').textContent = 'There is nothing to send yet. Type or paste something first.';
     return $('text').focus();
   }
   const typed = $('text').value;
-  $('send-text').disabled = true;
+  sendingText = true;
+  showTextTarget();
   try {
-    const refused = await sendThings([text]);
+    await sweep();
+    if (!ended && !canReach(textTo)) return; // removed just now, which the window already says
+    const refused = await sendThings([text], textTo);
     if (refused.length) {
       $('text-error').textContent = 'The list is full. Remove something from it first. Your text stays here.';
       return;
@@ -1514,7 +1562,8 @@ $('text-form').onsubmit = async (event) => {
     console.warn('Text', error);
     $('text-error').textContent = 'That could not be sent. Your text is still here, so you can try again.';
   } finally {
-    $('send-text').disabled = false;
+    sendingText = false;
+    showTextTarget();
   }
 };
 

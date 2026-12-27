@@ -135,6 +135,7 @@ test('a waiting share that passes a day is not sent with a fresh one', async () 
   await share(page, [['too-late.txt', 'x']]);
   await signIn(page);
   await waiting(page).filter({ hasText: 'too-late.txt' }).waitFor();
+  await page.locator('.target', { hasText: 'All devices' }).click();
   // A day passes between two clean-ups, and the user presses Send first.
   await page.evaluate(() => {
     globalThis.realNow = Date.now;

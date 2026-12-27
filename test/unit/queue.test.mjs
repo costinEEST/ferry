@@ -161,7 +161,7 @@ test('what waits goes to one place only when all of it agrees and the device is 
 test('a caption stays with its files, in the list and in what waits', () => {
   const batch = (name, files, more = {}) => [
     ...Array.from({ length: files }, (_, n) => ({ id: `${name}${n}`, batch: name, n })),
-    { id: `${name}-caption`, batch: name, n: files, kind: 'text', ...more },
+    { id: `${name}-caption`, batch: name, n: files, kind: 'text', caption: true, ...more },
   ];
   const ids = (list) => list.map((thing) => thing.id).join();
   const fits = (things, held) => ids(takeWhatFits(things, held).accepted);
@@ -176,6 +176,10 @@ test('a caption stays with its files, in the list and in what waits', () => {
   );
   assert.equal(huge.refused.length, 21);
   assert.equal(fits(batch('a', MAX_ITEMS + 20), MAX_ITEMS - 1), '');
+  // A very long caption is an ordinary file, not a text. It still belongs to its photo.
+  const long = batch('a', 1, { kind: undefined });
+  assert.equal(fits(long, MAX_ITEMS - 1), '');
+  assert.equal(fits(long, MAX_ITEMS - 2), 'a0,a-caption');
 });
 
 test('what was sent together is shown together, in whatever order it arrives', () => {
@@ -197,6 +201,8 @@ test('what was sent together is shown together, in whatever order it arrives', (
     { batch: 'x'.repeat(65), n: 1 },
     { batch: 5, n: 1 },
     { batch: 'x', n: '1' },
+    { batch: 'x', n: -2 },
+    { batch: 'x', n: 0.5 },
     { batch: 'x' },
     { batch: '', n: 1 },
   ])

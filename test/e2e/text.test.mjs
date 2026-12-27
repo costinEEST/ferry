@@ -33,7 +33,7 @@ before(async () => {
   await laptop.page.locator('#status', { hasText: 'connected' }).waitFor();
 });
 after(async () => {
-  await browsers?.stop(passed < 16);
+  await browsers?.stop(passed < 19);
   await server?.stop();
 });
 
@@ -410,7 +410,9 @@ test('what waits remembers where it may go, also after a reload', async () => {
   await mustChoose();
   await page.getByRole('button', { name: 'Discard' }).click();
   await page.locator('#shares').waitFor({ state: 'hidden' });
-  assert.equal(await page.locator('#target-list input:checked').inputValue(), 'all');
+  // What waited is gone, but the page doesn't go back to everyone by itself.
+  assert.equal(await page.locator('#target-list input:checked').count(), 0);
+  await page.locator('.target', { hasText: 'Tablet' }).click();
 
   // Two of three fit. The one that waits is still for the tablet only.
   await prefer(page, 'Send to the device I chose last');
@@ -469,6 +471,157 @@ test('what waits remembers where it may go, also after a reload', async () => {
   await page.reload();
   await ready(page);
   await tidy();
+  passed++;
+});
+
+/** Something that waits on this device, as the service worker leaves it. */
+const stage = (page, share) =>
+  page.evaluate(async (share) => {
+    const { deviceDb } = await ferry();
+    const account = await deviceDb.get('kv', 'account');
+    const file = new File(['x'], `${share.id}.txt`);
+    await deviceDb.put('shared', { batch: share.id, n: 0, account, file, at: Date.now(), ...share });
+  }, share);
+/** A day goes by for everything that waits, and the page notices. */
+const expire = async (page) => {
+  await page.evaluate(async () => {
+    const { deviceDb } = await ferry();
+    for (const share of await deviceDb.all('shared')) await deviceDb.put('shared', { ...share, at: 1 });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.locator('#shares').waitFor({ state: 'hidden' });
+};
+const TABLET = { id: 'tablet-0001', name: 'Tablet' };
+/** Where each thing on the list goes, as it is stored: null is everyone. */
+const destinations = async (page, n) => {
+  const read = () => page.evaluate(async () => (await (await ferry()).db.all('outbox')).map((item) => item.to));
+  for (let i = 0; (await read()).length < n && i < 200; i++) await page.waitForTimeout(20);
+  return read();
+};
+async function waitForTablet(page) {
+  await stage(page, { id: 'waits', to: TABLET });
+  await page.reload();
+  await page.locator('#send-shares', { hasText: 'Send to Tablet' }).waitFor();
+}
+
+test('a text goes where its button says, whatever happens behind the window', async () => {
+  const { page } = phone;
+  const other = await tablet();
+  const button = page.locator('#send-text');
+  await waitForTablet(page);
+  await page.getByRole('button', { name: 'Send text or a link' }).click();
+  await page.locator('#text').fill('for the tablet only');
+  await expire(page);
+  assert.equal(await button.textContent(), 'Send to Tablet');
+  await button.click();
+  assert.deepEqual(await destinations(page, 1), [[TABLET.id]]);
+  await tidy();
+
+  // The device is removed while the window is open.
+  await page.locator('.target', { hasText: 'Tablet' }).click();
+  await page.getByRole('button', { name: 'Send text or a link' }).click();
+  await page.locator('#text').fill('do not lose me');
+  assert.equal(await button.textContent(), 'Send to Tablet');
+  other.ws.close();
+  await laptop.page.getByRole('button', { name: 'Devices', exact: true }).click();
+  laptop.page.once('dialog', (d) => d.accept());
+  await laptop.page.getByRole('button', { name: 'Remove Tablet', exact: true }).click();
+  await laptop.page.locator('#close-devices').click();
+  await page.locator('#text-error', { hasText: 'Tablet was removed. Close this window' }).waitFor();
+  await shot(page, 'text-removed');
+  assert.ok(await button.isDisabled());
+  await page.locator('#text').press('Control+Enter');
+  await page.waitForTimeout(300);
+  assert.equal(await page.locator('#text').inputValue(), 'do not lose me');
+  assert.equal(await page.locator('#sent li').count(), 0);
+  assert.ok(await page.locator('#shares').isHidden());
+  // The way out that the window names.
+  await page.locator('#close-text').click();
+  await page.locator('.target', { hasText: 'All devices' }).click();
+  await page.getByRole('button', { name: 'Send text or a link' }).click();
+  assert.equal(await page.locator('#text').inputValue(), 'do not lose me');
+  assert.equal(await button.textContent(), 'Send to all devices');
+  await button.click();
+  await textWith(laptop.page, 'do not lose me').waitFor();
+  await tidy();
+  passed++;
+});
+
+test('the page never adds devices to the destination by itself', async () => {
+  const { page } = phone;
+  const other = await tablet();
+  const file = (name) => ({ name, mimeType: 'text/plain', buffer: Buffer.from('x') });
+  const isTablet = async () => {
+    assert.equal(await page.locator('#target-list input:checked').inputValue(), TABLET.id);
+  };
+  await waitForTablet(page);
+  await expire(page);
+  await isTablet();
+  await page.setInputFiles('#picker', [file('after.txt')]);
+  assert.deepEqual(await destinations(page, 1), [[TABLET.id]]);
+  await paste(page, { text: 'pasted after' });
+  assert.deepEqual(await destinations(page, 2), [[TABLET.id], [TABLET.id]]);
+  await tidy();
+
+  // The system's window for choosing files is open meanwhile. Then a device that was not meant takes over.
+  await waitForTablet(page);
+  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.locator('#quay').click()]);
+  await stage(page, { id: 'unclear', to: 'ask' });
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await page.locator('#send-shares', { hasText: 'Choose where to send' }).waitFor();
+  await chooser.setFiles([file('chosen.txt')]);
+  assert.deepEqual(await destinations(page, 1), [[TABLET.id]]);
+  await expire(page);
+  assert.equal(await page.locator('#target-list input:checked').count(), 0, 'and it still has to be chosen');
+  await tidy();
+
+  // The same while files are dragged over the page.
+  await waitForTablet(page);
+  const drag = (type) =>
+    page.evaluate((type) => {
+      const dataTransfer = new DataTransfer();
+      dataTransfer.items.add(new File(['x'], 'dragged.txt'));
+      document.body.dispatchEvent(new DragEvent(type, { dataTransfer, bubbles: true, cancelable: true }));
+    }, type);
+  await drag('dragenter');
+  await stage(page, { id: 'unclear', to: 'ask' });
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await page.locator('#send-shares', { hasText: 'Choose where to send' }).waitFor();
+  await drag('drop');
+  assert.deepEqual(await destinations(page, 1), [[TABLET.id]]);
+  await expire(page);
+  await page.reload();
+  await ready(page);
+  assert.equal(await page.locator('#target-list input:checked').inputValue(), 'all', 'a fresh page starts as always');
+  await tidy();
+  other.send({ type: 'forget', id: TABLET.id });
+  other.ws.close();
+  passed++;
+});
+
+test('a share that nobody gave a destination asks, whatever the setting says', async () => {
+  const { page } = phone;
+  await prefer(page, 'Send to all my devices');
+  await stage(page, { id: 'from-before' });
+  await page.reload();
+  await page.locator('#send-shares', { hasText: 'Choose where to send' }).waitFor();
+  assert.ok(await page.locator('#send-shares').isDisabled());
+  await page.getByRole('button', { name: 'Discard' }).click();
+  await page.locator('#shares').waitFor({ state: 'hidden' });
+
+  await signOut(page);
+  await share(page, [['signed-out.txt', 'x']]);
+  const stored = await page.evaluate(async () => {
+    const { deviceDb } = await import('/store.js');
+    return (await deviceDb.all('shared')).map((s) => s.to);
+  });
+  assert.deepEqual(stored, ['ask']);
+  await signIn(page);
+  await page.locator('#send-shares', { hasText: 'Choose where to send' }).waitFor();
+  await page.getByRole('button', { name: 'Discard' }).click();
+  await page.locator('#shares').waitFor({ state: 'hidden' });
+  await page.reload();
+  await ready(page);
   passed++;
 });
 
@@ -536,6 +689,17 @@ test('a caption waits and arrives together with its photos', async () => {
     ['one.jpg', 'x'],
     ['two.jpg', 'x'],
   ];
+  // One that is too long to be shown as a text is a file of its own, and still stays with its photo.
+  await fill(page, 99);
+  await share(page, [['photo.jpg', 'x']], { text: 'word '.repeat(20_001) });
+  await page.locator('#shares-text', { hasText: 'photo.jpg and Text.txt' }).waitFor();
+  assert.equal(await page.locator('#sent .name', { hasText: /jpg/ }).count(), 0);
+  await page.reload();
+  await page.locator('#shares-text', { hasText: 'photo.jpg and Text.txt' }).waitFor();
+  await page.getByRole('button', { name: 'Discard' }).click();
+  await page.locator('#shares').waitFor({ state: 'hidden' });
+  await empty(page);
+
   await fill(page, 98);
   await share(page, photos, { title: 'one.jpg', text: 'Our holiday' });
   await page.locator('#shares-text', { hasText: 'one.jpg, two.jpg and Our holiday' }).waitFor();

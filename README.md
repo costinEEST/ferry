@@ -146,7 +146,9 @@ Installing is what puts Ferry in Android's share menu. It can take a minute to a
 - **Ask me where to send.** Nothing is sent until you pick a device and press Send.
 - **Send to the device I chose last**, which is the last device you picked under **To**. If it was removed, Ferry asks.
 
-A share that waits remembers this. Reloading the page or changing the setting doesn't send it anywhere else, and the button always names where it will go.
+A share that waits remembers this. Reloading the page or changing the setting doesn't send it anywhere else, and the button always names where it will go. If nobody said where, for example because you were signed out or an older version kept it, Ferry asks.
+
+The destination never gets wider by itself. When a share for one device expires or is discarded, that device stays chosen until you pick something else or reload the page. If the device is removed while you type a text, the text stays in its window and you choose again.
 
 **Hiding what you sent.** The list of what you send shows the first words of each text, for up to a day. To show only "Text", tick **Devices > Hide text previews in the list of what I send**. This is only about the device you set it on. The other device still shows the text.
 
@@ -324,7 +326,7 @@ npm run test:e2e                  # browser tests, about a minute
 |---|---|
 | `test/unit` | The rules for offers, shares and expiry, encryption, sessions, storage for each account |
 | `test/server` | The real Worker and Durable Object: access rules, accounts kept apart, pairing, limits, push |
-| `test/e2e` | Separate browsers as separate devices: accounts, the share menu, text and links, a device that still runs version 1.2.0, a large file that is cut off and resumes, notifications, blocked networks |
+| `test/e2e` | Separate browsers as separate devices: accounts, the share menu, text and links, data between this version's page and that of 1.2.0, a browser that updates from 1.2.0 with its service worker and stored data, a large file that is cut off and resumes, notifications, blocked networks |
 
 GitHub and the push service are replaced by stand-ins, so the tests need no keys. GitHub Actions runs everything on each pull request and on `main`.
 

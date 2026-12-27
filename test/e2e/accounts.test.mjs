@@ -244,6 +244,8 @@ test('a share that an account has sent is never shown to another, also when stor
   await signIn(page);
   await waiting.filter({ hasText: 'no-room-for-a-copy.txt and list-is-full.txt' }).waitFor();
 
+  await page.locator('.target', { hasText: 'All devices' }).click();
+
   // Not even the owner can be saved: nothing is sent.
   await page.evaluate(async () => {
     const { deviceDb, db } = await ferry();
@@ -272,6 +274,7 @@ test('a share that an account has sent is never shown to another, also when stor
     document.dispatchEvent(new Event('visibilitychange'));
   });
   await waiting.filter({ hasText: 'discarded.txt' }).waitFor();
+  await page.locator('.target', { hasText: 'All devices' }).click(); // asked again, because something was added
   await page.evaluate(async () => (await ferry()).removeShare('discarded'));
 
   // One is sent without a copy in the list, the other doesn't fit.
