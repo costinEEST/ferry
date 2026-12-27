@@ -8,6 +8,10 @@ export const SESSION_SECONDS = 90 * 24 * 3600;
 export const STATE_SECONDS = 600;
 
 export const MAX_SEALED_PUSH = 2500;
+/** How often a page from before an update may be made to reconnect. */
+export const NUDGE_EVERY = 10_000;
+/** Not one of the codes in CLOSE, so every version of the page connects again. */
+export const RECONNECT = 1012;
 /** A device that hasn't answered a keep-alive for this long counts as offline. */
 export const STALE_AFTER = 90_000;
 

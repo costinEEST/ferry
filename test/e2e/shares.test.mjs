@@ -274,6 +274,13 @@ test('a page from before an update gets no list in parts, and the user is told t
   assert.ok(lists.length > 1);
   assert.equal(lists.flatMap((l) => l.items).length, 100);
   await notice.waitFor({ state: 'hidden' });
+
+  // A page that opens with a long list makes an older one connect again, because that is when it offers its files.
+  const waitingForUs = await listFor({});
+  await page.reload();
+  assert.equal(await waitingForUs.tablet.closed, 1012);
+  await ready(page);
+
   const { tablet: newest } = await listFor({ protocol: 99 });
   await page.getByText('Reload this page to get the new version').waitFor();
   tablet.ws.close();

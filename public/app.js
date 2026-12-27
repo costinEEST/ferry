@@ -604,7 +604,11 @@ const isOutdated = (peer) => (hub.device(peer)?.protocol ?? 1) < PROTOCOL;
 function sendItems(peer, ask = false) {
   const items = offersFor(outbox, peer, { isMoving: (item) => isGiving(item, peer) });
   const lists = splitOffers(items);
-  if (lists.length > 1 && isOutdated(peer)) return; // it would take each part for the whole list
+  if (lists.length > 1 && isOutdated(peer)) {
+    // It would take each part for the whole list. We still want its files, and it offers them when it connects.
+    if (ask) hub.send({ type: 'nudge', id: peer });
+    return;
+  }
   const list = crypto.randomUUID();
   for (const [part, some] of lists.entries())
     hub.signal(peer, { t: 'items', items: some, ask, list, part, parts: lists.length });

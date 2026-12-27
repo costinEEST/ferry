@@ -187,6 +187,33 @@ test('devices can be renamed and removed, and a second tab replaces the first', 
   await a.next((m) => ids(m)?.join() === 'device-a');
 });
 
+test('an older page can be made to connect again, but not a current one, and not over and over', async () => {
+  const user = freshUser();
+  const hello = async (id, more) => {
+    const device = await connect(base, user);
+    device.send({ type: 'hello', id, keyId: KEY, name: id, kind: 'mobile', ...more });
+    await device.next((m) => ids(m)?.includes(id));
+    return device;
+  };
+  const current = await hello('current-1', { protocol: 2 });
+  const other = await hello('current-2', { protocol: 2 });
+  const old = await hello('old-page-1', {});
+  old.send({ type: 'nudge', id: 'current-1' });
+  current.send({ type: 'nudge', id: 'current-2' });
+  current.send({ type: 'nudge', id: 'old-page-1' });
+  const code = await old.closed;
+  assert.equal(code, 1012);
+  assert.ok(!Object.values(CLOSE).includes(code), 'a page would not come back after one of these');
+
+  const again = await hello('old-page-1', {});
+  current.send({ type: 'nudge', id: 'old-page-1' });
+  for (const device of [current, other, again]) {
+    device.send('ping');
+    await device.next((m) => m === 'pong');
+    assert.equal(device.ws.readyState, 1);
+  }
+});
+
 test('starting pairing again disconnects the others and forgets the key', async () => {
   const user = freshUser();
   const a = await join(user, 'device-a');

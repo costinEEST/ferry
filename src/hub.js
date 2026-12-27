@@ -1,7 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import { CLOSE, MAX_DEVICES, MAX_MESSAGE } from '../public/constants.js';
 import { cleanDeviceName } from '../public/utils.js';
-import { MAX_SEALED_PUSH, STALE_AFTER } from './constants.js';
+import { MAX_SEALED_PUSH, NUDGE_EVERY, RECONNECT, STALE_AFTER } from './constants.js';
 import { isPushEndpoint, sendPush } from './push.js';
 
 /**
@@ -10,6 +10,8 @@ import { isPushEndpoint, sendPush } from './push.js';
  * key that only the paired devices hold. It does see device names and who is online.
  */
 export class Hub extends DurableObject {
+  nudged = new Map(); // device -> when we last made it reconnect
+
   constructor(ctx, env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
@@ -62,6 +64,8 @@ export class Hub extends DurableObject {
         this.sql.exec('UPDATE devices SET push = ? WHERE id = ?', value, me.id);
         return this.roster();
       }
+      case 'nudge':
+        return this.nudge(me, m.id);
       case 'rename':
         this.sql.exec('UPDATE devices SET name = ? WHERE id = ?', cleanDeviceName(m.name), me.id);
         return this.roster();
@@ -70,6 +74,20 @@ export class Hub extends DurableObject {
         this.sql.exec('DELETE FROM devices WHERE id = ?', String(m.id));
         for (const peer of this.sockets(m.id)) peer.close(CLOSE.removed, 'Removed');
         return this.roster();
+    }
+  }
+
+  /** A page from before an update can't be asked for its files when our list is too long for it. But it offers
+      them by itself each time it connects, so make it connect again. Transfers don't pass through here, and go on. */
+  nudge(me, id) {
+    if (typeof id !== 'string' || Date.now() - (this.nudged.get(id) ?? 0) < NUDGE_EVERY) return;
+    for (const ws of this.sockets(id)) {
+      const it = ws.deserializeAttachment();
+      if (it.protocol >= me.protocol) continue;
+      this.nudged.set(id, Date.now());
+      ws.serializeAttachment({ ...it, id: null });
+      ws.close(RECONNECT, 'Connect again');
+      this.roster();
     }
   }
 
