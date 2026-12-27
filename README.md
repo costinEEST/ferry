@@ -90,6 +90,7 @@ Do the first deploy by hand, as in [Install and deploy](#install-and-deploy), an
    - Enforcement: **Active**. Target: the default branch. Leave the bypass list empty
    - Turn on **Require a pull request before merging**, with 0 approvals if you work alone
    - Turn on **Require status checks to pass** and add `test`
+   - Under it, turn on **Require branches to be up to date before merging**, so the tests cover what `main` will be after the merge
    - Keep **Block force pushes** on
 2. **Connect the repository.** In the Cloudflare dashboard, open **Workers & Pages > ferry > Settings > Builds** and choose **Connect**. When GitHub asks, give Cloudflare access to this repository only.
 
@@ -252,7 +253,7 @@ The pairing key that encrypts file names isn't in this list. Your devices make i
 
 ### Change a secret
 
-These work without `.prod.vars`. The change is live at once, with no deploy.
+These work without `.prod.vars`. Wrangler creates and immediately deploys a new Worker version containing the updated secret. You don't need to run `npm run deploy` separately.
 
 ```sh
 # Asks for the new value
