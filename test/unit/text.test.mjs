@@ -11,6 +11,7 @@ import {
   previewOf,
   safeLink,
   splitLinks,
+  textFile,
   textToSend,
 } from '../../public/text.js';
 
@@ -116,6 +117,11 @@ test('what comes with a share is put together without repeating lines', () => {
     [{ title: url, url }, url],
     [{ title: 'Story', text: 'Story', url }, `Story\n${url}`],
     [{ text: 'one\r\n  two' }, 'one\n  two'],
+    [{ title: url, text: `Read ${url} today` }, `Read ${url} today`],
+    [{ title: `${url}/`, text: 'Read', url: `${url}/` }, `Read\n${url}/`],
+    [{ title: 'https://a.example', url: 'https://a.example/' }, 'https://a.example/'],
+    [{ title: 'IMG_1.jpg', names: ['IMG_1.jpg'] }, ''],
+    [{ title: 'IMG_1', text: 'Beach', names: ['IMG_1.jpg', 'IMG_2.jpg'] }, 'Beach'],
     [{ title: ' ', text: '', url: null }, ''],
     [{}, ''],
   ];
@@ -147,4 +153,27 @@ test('files and texts are counted apart', () => {
     '1 file and 1 text',
     '2 files and 2 texts',
   ]);
+});
+
+test('an address that stands alone is opened exactly as it is', () => {
+  for (const url of [
+    'https://a.example/path!',
+    'https://a.example/x.',
+    'https://a.example/(a',
+    "https://a.example/it's?",
+  ]) {
+    assert.deepEqual(linksIn(url), [safeLink(url)]);
+    assert.deepEqual(linksIn(`  ${url} \n`), [safeLink(url)]);
+    assert.deepEqual(linksIn(`Title\n${url}\nmore`), [safeLink(url)]);
+  }
+  assert.deepEqual(linksIn('see https://a.example/path!'), ['https://a.example/path']);
+  assert.deepEqual(linksIn('https://a.example/path! is it'), ['https://a.example/path']);
+  assert.deepEqual(linksIn('https://bank.example@evil.example/!'), []);
+});
+
+test('the other device has no say in what a text is saved as', async () => {
+  const lie = { id: 'a', kind: 'text', name: 'note.html', type: 'text/html', size: 5 };
+  assert.deepEqual(readOffers([lie]), [{ id: 'a', name: TEXT_NAME, size: 5, type: 'text/plain', kind: TEXT_KIND }]);
+  const file = textFile('<b>hi</b>');
+  assert.deepEqual([file.name, file.type, await file.text()], [TEXT_NAME, 'text/plain;charset=utf-8', '<b>hi</b>']);
 });

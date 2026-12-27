@@ -23,7 +23,11 @@ export function textToSend(raw) {
 }
 
 /** What to call something on the device that sends it. */
-export const labelOf = ({ label, name, file }) => label || cleanFileName(name ?? file.name);
+export const labelOf = ({ kind, label, name, file }, hideWords = false) =>
+  kind === TEXT_KIND && hideWords ? 'Text' : label || cleanFileName(name ?? file.name);
+
+/** The file for "Save as .txt": made from the words on the page, never from what the other device called it. */
+export const textFile = (text) => new File([text], TEXT_NAME, { type: 'text/plain;charset=utf-8' });
 
 /** Only http and https, and no user name in front of the site: "https://bank.example@evil.example" misleads. */
 export function safeLink(address) {
@@ -53,7 +57,11 @@ export function splitLinks(text) {
   let done = 0;
   for (const match of text.matchAll(/(?<![\p{L}\p{N}])https?:\/\/[^\s<>"“”]+/giu)) {
     if (match[0].length > MAX_LINK) continue; // no real address, and slow to look through
-    const address = withoutEnding(match[0]);
+    // An address on a line of its own is meant exactly as it stands. In a sentence it may have a full stop after it.
+    const end = match.index + match[0].length;
+    const before = text.slice(text.lastIndexOf('\n', match.index) + 1, match.index);
+    const after = text.slice(end, text.indexOf('\n', end) < 0 ? undefined : text.indexOf('\n', end));
+    const address = before.trim() || after.trim() ? withoutEnding(match[0]) : match[0];
     const href = safeLink(address);
     if (!href) continue;
     if (match.index > done) pieces.push({ text: text.slice(done, match.index) });
@@ -83,22 +91,28 @@ export function previewOf(text, isWhole = false) {
   return { pieces: [...start, { text: '…' }], isCut: true };
 }
 
+/** Is this address already in the text? */
+const mentions = (text, address) =>
+  text.split(/\s+/).includes(address) || (!!safeLink(address) && linksIn(text).includes(safeLink(address)));
+
 /** Put together what came with a share. Apps often repeat the title or the link inside the text. */
-export function joinShared({ title, text, url }) {
+export function joinShared({ title, text, url, names = [] }) {
   const [heading, body, link] = [title, text, url].map((part) =>
     typeof part === 'string' ? part.replace(/\r\n?/g, '\n') : '',
   );
   const lines = body.split('\n').map((line) => line.trim());
+  const address = link.trim();
   const parts = [];
   const name = heading.trim();
   const isRepeated =
     lines.includes(name) ||
-    name === link.trim() ||
+    name === address ||
+    names.some((file) => file === name || file.replace(/\.[^.]+$/, '') === name) || // galleries do this
+    (!!safeLink(name) && (safeLink(name) === safeLink(address) || mentions(body, name))) ||
     (body.trim().startsWith(name) && !/^[\p{L}\p{N}]/u.test(body.trim().slice(name.length)));
   if (name && !isRepeated) parts.push(name);
   if (body.trim()) parts.push(body);
-  const address = link.trim();
-  if (address && !lines.includes(address) && !linksIn(body).includes(safeLink(address))) parts.push(address);
+  if (address && !mentions(body, address)) parts.push(address);
   return parts.join('\n');
 }
 

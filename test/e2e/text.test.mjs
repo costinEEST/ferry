@@ -33,7 +33,7 @@ before(async () => {
   await laptop.page.locator('#status', { hasText: 'connected' }).waitFor();
 });
 after(async () => {
-  await browsers?.stop(passed < 11);
+  await browsers?.stop(passed < 16);
   await server?.stop();
 });
 
@@ -71,6 +71,8 @@ async function tidy() {
         .nth(left - 1)
         .waitFor({ state: 'detached' });
     }
+    // Also from storage: a page that is opened before that would find it again, and offer it.
+    while (await page.evaluate(async () => (await (await ferry()).db.all('outbox')).length)) await page.waitForTimeout(20);
   }
 }
 /** Another paired device, that keeps everything the hub gives it. */
@@ -264,9 +266,15 @@ test('the words never reach the server, another device or a notification', async
   await new Promise((r) => setTimeout(r, 1500));
   await phone.page.goto(base);
   await ready(phone.page);
-  const notes = await phone.page.evaluate(async () =>
-    (await (await navigator.serviceWorker.ready).getNotifications()).map((n) => [n.title, n.body]),
-  );
+  const shown = () =>
+    phone.page.evaluate(async () =>
+      (await (await navigator.serviceWorker.ready).getNotifications()).map((n) => [n.title, n.body]),
+    );
+  let notes = await shown();
+  for (let i = 0; !notes.length && i < 100; i++) {
+    await phone.page.waitForTimeout(100); // on a busy computer the worker needs longer
+    notes = await shown();
+  }
   assert.deepEqual(notes, [[`Text from ${news.device}`, 'Open Ferry to read it.']]);
   passed++;
 });
@@ -292,7 +300,7 @@ test('a caption goes along with shared files, and a shared link comes as a text'
 test('shares go where the user prefers, and never to everyone instead', async () => {
   const { page } = phone;
   const other = await tablet();
-  const prefer = async (label) => {
+  const choose = async (label) => {
     await page.getByRole('button', { name: 'Devices', exact: true }).click();
     await page.getByLabel(label).check();
     if (label === 'Ask me where to send') await shot(page, 'share-choice');
@@ -301,7 +309,7 @@ test('shares go where the user prefers, and never to everyone instead', async ()
   const offeredToTablet = () => other.heard.filter((m) => m.t === 'items').at(-1)?.items.length ?? 0;
   const sendButton = page.locator('#send-shares');
 
-  await prefer('Ask me where to send');
+  await choose('Ask me where to send');
   await share(page, [], { text: 'ask first' });
   await page.locator('#shares-text', { hasText: 'ask first' }).waitFor();
   await page.locator('#target-lost', { hasText: /^Choose where to send\.$/ }).waitFor();
@@ -309,6 +317,7 @@ test('shares go where the user prefers, and never to everyone instead', async ()
   await shot(page, 'share-ask');
   await page.waitForTimeout(500);
   assert.equal(await textWith(laptop.page, 'ask first').count(), 0);
+  assert.deepEqual(await sent(page), [], 'nothing is on offer yet');
   assert.equal(offeredToTablet(), 0);
   await page.locator('.target', { hasText: 'Tablet' }).click();
   await sendButton.click();
@@ -317,7 +326,7 @@ test('shares go where the user prefers, and never to everyone instead', async ()
   assert.equal(offeredToTablet(), 1);
   assert.equal(await textWith(laptop.page, 'ask first').count(), 0);
 
-  await prefer('Send to the device I chose last (Tablet)');
+  await choose('Send to the device I chose last (Tablet)');
   await share(page, [], { text: 'to the last one' });
   await page.locator('#sent .name', { hasText: 'to the last one' }).waitFor();
   await page.waitForTimeout(300);
@@ -339,9 +348,241 @@ test('shares go where the user prefers, and never to everyone instead', async ()
   await sendButton.click();
   await textWith(laptop.page, 'nowhere to go').waitFor();
 
-  await prefer('Send to all my devices');
+  await choose('Send to all my devices');
   await share(page, [], { text: 'to everyone' });
   await textWith(laptop.page, 'to everyone').waitFor();
+  await tidy();
+  passed++;
+});
+
+/** Files that fill the list up to `n`. */
+async function fill(page, n) {
+  const held = await page.locator('#sent li').count();
+  await page.setInputFiles(
+    '#picker',
+    Array.from({ length: n - held }, (_, i) => ({
+      name: `f${i}.txt`,
+      mimeType: 'text/plain',
+      buffer: Buffer.from('x'),
+    })),
+  );
+  const saved = () => page.evaluate(async () => (await (await ferry()).db.all('outbox')).length);
+  while ((await saved()) < n) await page.waitForTimeout(50);
+}
+async function empty(page) {
+  await page.evaluate(async () => {
+    const { db } = await ferry();
+    for (const { id } of await db.all('outbox')) await db.remove('outbox', id);
+  });
+  await page.reload();
+  await ready(page);
+}
+async function prefer(page, label) {
+  await page.getByRole('button', { name: 'Devices', exact: true }).click();
+  await page.getByLabel(label).check();
+  await page.locator('#close-devices').click();
+}
+
+test('what waits remembers where it may go, also after a reload', async () => {
+  const { page } = phone;
+  const send = page.locator('#send-shares');
+  const reload = async () => {
+    await page.reload();
+    await page.locator('#shares-text').waitFor();
+  };
+  const mustChoose = async () => {
+    assert.equal(await send.textContent(), 'Choose where to send');
+    assert.ok(await send.isDisabled());
+    assert.equal(await page.locator('#target-list input:checked').count(), 0);
+  };
+  const other = await tablet();
+  await page.locator('.target', { hasText: 'Tablet' }).click();
+
+  await prefer(page, 'Ask me where to send');
+  await share(page, [], { text: 'think first' });
+  await page.locator('#shares-text', { hasText: 'think first' }).waitFor();
+  await mustChoose();
+  await reload();
+  await mustChoose();
+  await prefer(page, 'Send to all my devices'); // is for the next share, not for this one
+  await reload();
+  await mustChoose();
+  await page.getByRole('button', { name: 'Discard' }).click();
+  await page.locator('#shares').waitFor({ state: 'hidden' });
+  assert.equal(await page.locator('#target-list input:checked').inputValue(), 'all');
+
+  // Two of three fit. The one that waits is still for the tablet only.
+  await prefer(page, 'Send to the device I chose last');
+  await fill(page, 98);
+  await share(
+    page,
+    ['one', 'two', 'three'].map((name) => [`${name}.txt`, 'x']),
+  );
+  await page.locator('#shares-text', { hasText: 'three.txt' }).waitFor();
+  await page.locator('#send-shares', { hasText: 'Send to Tablet' }).waitFor();
+  await reload();
+  await page.locator('#send-shares', { hasText: 'Send to Tablet' }).waitFor();
+
+  other.ws.close();
+  await page.getByRole('button', { name: 'Devices', exact: true }).click();
+  page.once('dialog', (d) => d.accept());
+  await page.getByRole('button', { name: 'Remove Tablet', exact: true }).click();
+  await page.locator('#close-devices').click();
+  await page.getByText('Tablet was removed. Choose where to send.').waitFor();
+  await mustChoose();
+  await reload();
+  await page.getByText('Tablet was removed. Choose where to send.').waitFor();
+  await mustChoose();
+  assert.equal(await laptop.page.locator('#arrivals .name', { hasText: /one|two|three/ }).count(), 0);
+  await page.getByRole('button', { name: 'Discard' }).click();
+  await page.locator('#shares').waitFor({ state: 'hidden' });
+  await prefer(page, 'Send to all my devices');
+  await empty(page);
+
+  // The page was closed after the share arrived and before it was handled.
+  await page.evaluate(async () => {
+    const { deviceDb, db } = await ferry();
+    const file = new File(['x'], 'interrupted.txt');
+    const account = await deviceDb.get('kv', 'account');
+    await deviceDb.put('shared', { id: 'i', batch: 'i', n: 0, account, to: 'ask', file, at: Date.now() });
+    await deviceDb.put('shared', { id: 'j', batch: 'j', n: 0, account, file, at: Date.now() });
+    await db.put('kv', 'ask', 'shareTo');
+  });
+  await reload();
+  await mustChoose();
+  // A choice made on this page is not for a share that turns up later, from another window.
+  await page.locator('.target', { hasText: 'All devices' }).click();
+  await page.locator('#send-shares', { hasText: 'Send to all devices' }).waitFor();
+  await page.evaluate(async () => {
+    const { deviceDb } = await ferry();
+    const account = await deviceDb.get('kv', 'account');
+    const file = new File(['x'], 'later.txt');
+    await deviceDb.put('shared', { id: 'k', batch: 'k', n: 0, account, to: 'ask', file, at: Date.now() });
+  });
+  await page.getByRole('button', { name: 'Discard' }).click();
+  await page.locator('#shares-text', { hasText: 'Not sent yet: later.txt' }).waitFor();
+  await mustChoose();
+  await page.getByRole('button', { name: 'Discard' }).click();
+  await page.locator('#shares').waitFor({ state: 'hidden' });
+  await prefer(page, 'Send to all my devices');
+  await page.reload();
+  await ready(page);
+  await tidy();
+  passed++;
+});
+
+test('a full list never loses what was typed or pasted', async () => {
+  const { page } = laptop;
+  await fill(page, 100);
+  await page.getByRole('button', { name: 'Send text or a link' }).click();
+  await page.locator('#text').fill('a long letter');
+  await page.locator('#send-text').click();
+  await page.locator('#text-error', { hasText: 'The list is full' }).waitFor();
+  assert.equal(await page.locator('#text').inputValue(), 'a long letter');
+  assert.ok(await page.locator('#text-dialog').isVisible());
+  await page.locator('#close-text').click();
+  await paste(page, { text: 'a pasted letter' });
+  await page.locator('#shares-text', { hasText: 'a pasted letter' }).waitFor();
+  await page.reload();
+  await page.locator('#shares-text', { hasText: 'a pasted letter' }).waitFor();
+  await empty(page);
+  await page.locator('#send-shares').click();
+  await textWith(phone.page, 'a pasted letter').waitFor();
+
+  // Pressed twice.
+  await page.getByRole('button', { name: 'Send text or a link' }).click();
+  await page.locator('#text').fill('only once');
+  await page.evaluate(() => {
+    for (let i = 0; i < 2; i++) document.getElementById('send-text').click();
+  });
+  await textWith(phone.page, 'only once').waitFor();
+  await page.waitForTimeout(300);
+  assert.equal(await textWith(phone.page, 'only once').count(), 1);
+  assert.equal(await page.locator('#text').inputValue(), '');
+  await tidy();
+  passed++;
+});
+
+test('a text is saved as plain text, whatever the other device calls it', async () => {
+  const { page } = laptop;
+  await phone.page.close();
+  await type(page, '<script>alert(1)</script>');
+  await page.locator('#sent li').waitFor();
+  await page.waitForTimeout(300);
+  await page.evaluate(async () => {
+    const { db } = await ferry();
+    for (const item of await db.all('outbox'))
+      await db.put('outbox', { ...item, name: 'note.html', type: 'text/html' });
+  });
+  await page.reload();
+  await ready(page);
+  phone.page = await phone.context.newPage();
+  await phone.page.goto(base);
+  await textWith(phone.page, 'alert(1)').waitFor();
+  const [download] = await Promise.all([
+    phone.page.waitForEvent('download'),
+    phone.page.getByRole('button', { name: 'Save as .txt' }).click(),
+  ]);
+  assert.equal(download.suggestedFilename(), 'Text.txt');
+  assert.equal(readFileSync(await download.path(), 'utf8'), '<script>alert(1)</script>');
+  await tidy();
+  passed++;
+});
+
+test('a caption waits and arrives together with its photos', async () => {
+  const { page } = phone;
+  const photos = [
+    ['one.jpg', 'x'],
+    ['two.jpg', 'x'],
+  ];
+  await fill(page, 98);
+  await share(page, photos, { title: 'one.jpg', text: 'Our holiday' });
+  await page.locator('#shares-text', { hasText: 'one.jpg, two.jpg and Our holiday' }).waitFor();
+  assert.equal(await page.locator('#sent .name', { hasText: /jpg/ }).count(), 0);
+  await empty(page);
+  await page.locator('#send-shares').click();
+  await textWith(laptop.page, 'Our holiday').waitFor();
+  await page.reload();
+  await laptop.page.reload();
+  await textWith(laptop.page, 'Our holiday').waitFor();
+  const rows = await laptop.page
+    .locator('#arrivals li')
+    .evaluateAll((all) =>
+      all.map((li) => [li.querySelector('.name, .words').textContent, li.classList.contains('together')]),
+    );
+  assert.deepEqual(rows, [
+    ['one.jpg', false],
+    ['two.jpg', true],
+    ['Our holiday', true],
+  ]);
+  await laptop.page.getByText('with these 2 files').waitFor();
+  await shot(laptop.page, 'caption');
+  assert.deepEqual(await sent(page), ['one.jpg', 'two.jpg', 'Our holiday']);
+  await tidy();
+  passed++;
+});
+
+test('the words of sent texts can be hidden on this device', async () => {
+  const { page } = laptop;
+  await type(page, 'my pin is 4711');
+  await page.locator('#sent .name', { hasText: '4711' }).waitFor();
+  await page.getByRole('button', { name: 'Devices', exact: true }).click();
+  await page.getByLabel('Hide text previews').check();
+  await shot(page, 'devices-desktop');
+  await page.locator('#close-devices').click();
+  const isHidden = async () => {
+    assert.deepEqual(await sent(page), ['Text']);
+    assert.ok(!(await page.locator('#send').innerHTML()).includes('4711'));
+  };
+  await isHidden();
+  await page.reload();
+  await page.locator('#sent li').waitFor();
+  await isHidden();
+  await textWith(phone.page, '4711').waitFor();
+  await page.getByRole('button', { name: 'Devices', exact: true }).click();
+  await page.getByLabel('Hide text previews').uncheck();
+  await page.locator('#close-devices').click();
+  assert.deepEqual(await sent(page), ['my pin is 4711']);
   await tidy();
   passed++;
 });

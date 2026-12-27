@@ -131,20 +131,24 @@ Installing is what puts Ferry in Android's share menu. It can take a minute to a
 
 **From the laptop:** drop files on the page, paste them, or click to choose them. Pick **All devices** or one device under **To**. The other device gets a notification. Open Ferry there and tap **Download**.
 
-**Text and links.** Click **Send text or a link** and type, or press Ctrl+V (Cmd+V on a Mac) anywhere on the page. If you copied a file, the file is sent and not its name. The text shows up on your other devices by itself while they have Ferry open:
+**Text and links.** Click **Send text or a link** and type, or press Ctrl+V (Cmd+V on a Mac) anywhere on the page. If you copied a file, the file is sent and not its name. If the list is full, a typed text stays in the window, and a pasted one waits under **Not sent yet**. The text shows up on your other devices by itself while they have Ferry open:
 
 - **Copy** puts the whole text on the clipboard, with its line breaks and spaces.
 - **Open** opens the link, when there is one. With several links, press the one you want in the text. Only `http` and `https` addresses become links.
-- **Save as .txt** makes a file of it.
+- **Save as .txt** makes a file called `Text.txt` of it.
 - **Clear** removes it from this device.
 
-**From the phone or tablet:** in any app, tap **Share** and choose **Ferry**. The file is offered to your other devices straight away. A link or text you share arrives as text, and a caption that comes with a photo arrives as a text next to it.
+**From the phone or tablet:** in any app, tap **Share** and choose **Ferry**. The file is offered to your other devices straight away. A link or text you share arrives as text, and a caption that comes with photos is shown right below them. Photos and their caption are always sent together, or wait together when the list is full.
 
 **Where shares go.** Under **Devices > When you share from another app**, choose for each device:
 
 - **Send to all my devices**, as long as you don't change it.
 - **Ask me where to send.** Nothing is sent until you pick a device and press Send.
 - **Send to the device I chose last**, which is the last device you picked under **To**. If it was removed, Ferry asks.
+
+A share that waits remembers this. Reloading the page or changing the setting doesn't send it anywhere else, and the button always names where it will go.
+
+**Hiding what you sent.** The list of what you send shows the first words of each text, for up to a day. To show only "Text", tick **Devices > Hide text previews in the list of what I send**. This is only about the device you set it on. The other device still shows the text.
 
 **When a share waits.** Ferry never drops a shared file without telling you. It keeps the file on the phone and shows **Not sent yet**, with a button to send it and one to discard it, when:
 
@@ -320,7 +324,7 @@ npm run test:e2e                  # browser tests, about a minute
 |---|---|
 | `test/unit` | The rules for offers, shares and expiry, encryption, sessions, storage for each account |
 | `test/server` | The real Worker and Durable Object: access rules, accounts kept apart, pairing, limits, push |
-| `test/e2e` | Separate browsers as separate devices: accounts, the share menu, text and links, a large file that is cut off and resumes, notifications, blocked networks |
+| `test/e2e` | Separate browsers as separate devices: accounts, the share menu, text and links, a device that still runs version 1.2.0, a large file that is cut off and resumes, notifications, blocked networks |
 
 GitHub and the push service are replaced by stand-ins, so the tests need no keys. GitHub Actions runs everything on each pull request and on `main`.
 

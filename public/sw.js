@@ -1,6 +1,6 @@
 // A module, so it shares its code with the page.
 import { unseal } from './crypto.js';
-import { deviceDb, openAccount } from './store.js';
+import { deviceDb, openAccount, shareChoice } from './store.js';
 import { describeNews, joinShared, textToSend } from './text.js';
 
 const CACHE = 'ferry-v3';
@@ -78,14 +78,24 @@ async function receiveShare(request) {
       .filter((f) => f instanceof File && (f.name || f.size))
       .map((file) => ({ file }));
     // A caption or link that came with the files goes along as a text of its own, after them.
-    const words = textToSend(joinShared({ title: form.get('title'), text: form.get('text'), url: form.get('url') }));
+    const names = things.map(({ file }) => file.name);
+    const [title, text, url] = ['title', 'text', 'url'].map((name) => form.get(name));
+    const words = textToSend(joinShared({ title, text, url, names }));
     if (words) things.push(words);
     if (!things.length) return Response.redirect('/?share=empty', 303);
     // Note who was signed in, so that another account on this browser never sees the files.
     const account = (await deviceDb.get('kv', 'account')) ?? null;
+    // Kept with the files, so that a reload or a changed setting can't send them somewhere else.
+    // If it can't be read here, the page looks it up.
+    const to =
+      account === null
+        ? undefined
+        : await openAccount(account)
+            .then(({ db }) => shareChoice(db))
+            .catch(() => undefined);
     const batch = crypto.randomUUID();
     for (const [n, thing] of things.entries()) {
-      await deviceDb.put('shared', { id: crypto.randomUUID(), batch, n, account, ...thing, at: Date.now() });
+      await deviceDb.put('shared', { id: crypto.randomUUID(), batch, n, account, to, ...thing, at: Date.now() });
     }
     return Response.redirect(`/?share=ready&batch=${batch}`, 303);
   } catch (error) {

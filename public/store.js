@@ -123,6 +123,12 @@ export async function openAccount(id) {
   return { id, db: accounts.get(name), folder: legacy ? LEGACY_FOLDER : FOLDER_PREFIX + id };
 }
 
+/** Where this account wants its shares to go from this device: 'all', 'ask', or the device chosen last. */
+export async function shareChoice(db) {
+  const choice = (await db.get('kv', 'shareTo')) ?? 'all';
+  return choice === 'last' ? ((await db.get('kv', 'lastTarget')) ?? 'ask') : choice;
+}
+
 export const openFolder = async (name) =>
   (await navigator.storage.getDirectory()).getDirectoryHandle(name, { create: true });
 

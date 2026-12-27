@@ -177,7 +177,7 @@ form {
 form label {
   font-weight: 700;
 }
-input:not([type="file"], [type="radio"]),
+input:not([type="file"], [type="radio"], [type="checkbox"]),
 textarea {
   width: 100%;
   min-height: 3rem;
@@ -186,7 +186,7 @@ textarea {
   border-radius: 4px;
   background: var(--deck);
 }
-input:not([type="file"], [type="radio"]) {
+input:not([type="file"], [type="radio"], [type="checkbox"]) {
   letter-spacing: 0.06em;
 }
 textarea {
@@ -429,6 +429,11 @@ legend {
     margin-top: 0.5rem;
   }
 }
+/* Sent together: no line in between. */
+.cargo > li.together {
+  border-top: 0;
+  padding-top: 0;
+}
 /* A text that has arrived: the words first, then what you can do with them. */
 .cargo > li.text {
   grid-template-columns: minmax(0, 1fr);
@@ -569,14 +574,16 @@ dialog[open] {
   border: 0;
   min-width: 0;
 }
-#share-to label {
+#share-to label,
+.check {
   display: flex;
   align-items: center;
   gap: 0.6rem;
   min-height: 2.5rem;
   cursor: pointer;
 }
-#share-to input {
+#share-to input,
+.check input {
   flex: none;
   width: 1.2rem;
   height: 1.2rem;
