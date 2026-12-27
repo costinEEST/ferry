@@ -1,8 +1,10 @@
 // Two GitHub accounts that use Ferry in the same browser must never see each other's files, keys or devices.
 import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { pairingCode, ready, signIn, signOut, startBrowsers } from '../helpers/browser.mjs';
-import { cookieFor, FRIEND, OWNER, startServer } from '../helpers/server.mjs';
+import { pairingCode, ready, signIn, signOut, startBrowsers, waitForProgress } from '../helpers/browser.mjs';
+import { connect, cookieFor, FRIEND, OWNER, startServer } from '../helpers/server.mjs';
 
 let server;
 let browsers;
@@ -14,7 +16,7 @@ before(async () => {
   browsers = startBrowsers(base);
 });
 after(async () => {
-  await browsers?.stop(passed < 3);
+  await browsers?.stop(passed < 5);
   await server?.stop();
 });
 
@@ -81,6 +83,112 @@ test('a second account on the same browser starts empty, and the first finds its
   assert.deepEqual(await identity(page), owner);
   await shared.close();
   await other.close();
+  passed++;
+});
+
+test('a page left open for one account stops when another signs in, and shows nothing of the first', async () => {
+  const shared = await browsers.device('two-tabs');
+  const old = shared.page;
+  const stopped = old.getByRole('heading', { name: 'Your sign-in changed' });
+  /** Everything a person at this page could still see or copy. */
+  const leftovers = () =>
+    old.evaluate(() => ({
+      sent: document.querySelectorAll('#sent li, #arrivals li, #device-list li').length,
+      code: document.querySelector('#code').textContent,
+      qr: document.querySelector('#qr').hasAttribute('src'),
+      dialog: document.querySelector('#devices').open,
+    }));
+  const nothing = { sent: 0, code: '', qr: false, dialog: false };
+  const user = { id: 501, login: OWNER.login }; // an account of its own, with an empty hub
+  const socket = old.waitForEvent('websocket');
+  await enter(old, user);
+  await ready(old);
+  await old.setInputFiles('#picker', file('first-account.txt'));
+  await old.locator('#sent .name', { hasText: 'first-account.txt' }).waitFor();
+  const code = await pairingCode(old);
+  const { key } = await identity(old);
+  // Someone who is paired with the first account, and sees when its page goes.
+  const watcher = await connect(base, user);
+  watcher.send({ type: 'hello', id: 'watcher-01', name: 'Watcher', kind: 'desktop', keyId: key });
+  const online = (yes) => (m) => m.devices?.some((d) => d.id !== 'watcher-01' && d.online === yes);
+  await watcher.next(online(true));
+  await old.getByRole('button', { name: 'Devices', exact: true }).click();
+  await old.getByRole('button', { name: 'Show pairing code' }).click();
+
+  // Another account signs in, in a second tab.
+  const tab = await shared.context.newPage();
+  server.outside.github = FRIEND;
+  await tab.goto(`${base}/auth/login`);
+  await stopped.waitFor();
+  assert.deepEqual(await leftovers(), nothing);
+  assert.ok((await socket).isClosed());
+  await watcher.next(online(false));
+  assert.ok(!(await old.content()).includes(code.slice(0, 4)));
+
+  // Nothing brings it back: not a file, a pairing link or a return to the page.
+  await old.setInputFiles('#picker', file('late.txt'));
+  await old.evaluate(() => {
+    location.hash = 'pair=nonsense';
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await old.waitForTimeout(1500);
+  assert.ok(await stopped.isVisible());
+  assert.deepEqual(await leftovers(), nothing);
+  assert.equal(await tab.locator('#sent li').count(), 0);
+
+  // The first account finds its file again, and signing out in one tab stops the other.
+  await tab.goto('about:blank');
+  await shared.context.clearCookies();
+  await enter(old, user);
+  await old.locator('#sent .name', { hasText: 'first-account.txt' }).waitFor();
+  await tab.goto(`${base}/style.css`);
+  await tab.evaluate(async () => {
+    await fetch('/auth/logout', { method: 'POST' });
+  });
+  await tab.goto(base);
+  await stopped.waitFor();
+  assert.deepEqual(await leftovers(), nothing);
+
+  // The cookie changes and no page says so. The page finds out when someone returns to it.
+  await enter(old, user);
+  await old.locator('#sent .name', { hasText: 'first-account.txt' }).waitFor();
+  const [name, value] = (await cookieFor(FRIEND)).split('=');
+  await shared.context.addCookies([
+    { name, value, domain: 'localhost', path: '/', secure: true, httpOnly: true, sameSite: 'Lax' },
+  ]);
+  await old.waitForTimeout(300);
+  assert.equal(await stopped.isVisible(), false);
+  await old.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await stopped.waitFor();
+  assert.deepEqual(await leftovers(), nothing);
+
+  watcher.ws.close();
+  await shared.close();
+  passed++;
+});
+
+test('a file that is being sent stops when another account signs in', async () => {
+  const user = { id: 502, login: OWNER.login };
+  const sender = await browsers.device('sender');
+  await enter(sender.page, user);
+  await ready(sender.page);
+  const receiver = await browsers.device('receiver');
+  await receiver.page.goto(`${base}/#pair=${await pairingCode(sender.page)}`);
+  await signIn(receiver.page);
+  await ready(receiver.page);
+  const big = join(browsers.dir, 'big.bin');
+  writeFileSync(big, Buffer.alloc(300e6, 7));
+  await sender.page.setInputFiles('#picker', big);
+  await receiver.page.getByRole('button', { name: 'Download big.bin' }).click();
+  await waitForProgress(receiver.page, 5);
+
+  const tab = await sender.context.newPage();
+  server.outside.github = FRIEND;
+  await tab.goto(`${base}/auth/login`);
+  await sender.page.getByRole('heading', { name: 'Your sign-in changed' }).waitFor();
+  await receiver.page.locator('#arrivals .detail', { hasText: 'Paused at' }).waitFor();
+  await sender.close();
+  await receiver.close();
   passed++;
 });
 

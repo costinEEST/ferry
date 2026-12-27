@@ -187,9 +187,10 @@ export async function receive({ hub, peer, item, folder, storeAs, signal, onProg
 }
 
 /** Answer another device's request for one of our files. */
-export async function give({ hub, request, file, onProgress }) {
+export async function give({ hub, request, file, signal, onProgress }) {
   const { from: peer, sid } = request;
   const link = new Link(hub, peer, sid);
+  signal.addEventListener('abort', () => link.fail('cancelled'), { once: true });
   try {
     const opened = new Promise((resolve) => {
       link.pc.ondatachannel = ({ channel }) => resolve(link.use(channel));

@@ -13,6 +13,7 @@ export class HubLink extends EventTarget {
   #retry;
   #delay = RETRY_MIN;
   #stopped = false;
+  #ended = false;
   #queue = Promise.resolve();
   #out = Promise.resolve();
   #lastPong = 0;
@@ -36,7 +37,7 @@ export class HubLink extends EventTarget {
 
   #connect() {
     clearTimeout(this.#retry);
-    if (this.#stopped) return;
+    if (this.#stopped || this.#ended) return;
     const ws = new WebSocket(
       `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/ws?account=${this.accountId}`,
     );
@@ -73,7 +74,7 @@ export class HubLink extends EventTarget {
 
   /** Phones freeze background pages, so check the connection as soon as we are visible again. */
   wake() {
-    if (this.#stopped || !this.#ws) return;
+    if (this.#stopped || this.#ended || !this.#ws) return;
     const ws = this.#ws;
     if (ws.readyState > 1) {
       this.#delay = RETRY_MIN;
@@ -92,8 +93,11 @@ export class HubLink extends EventTarget {
   }
 
   async #handle(m) {
+    if (this.#ended) return;
     if (m.type === 'state') {
-      this.#keys = await this.onState(m.keyId);
+      const keys = await this.onState(m.keyId);
+      if (this.#ended) return;
+      this.#keys = keys;
       if (this.#keys) this.send({ type: 'hello', id: this.id, keyId: this.#keys.id, ...this.describe() });
     } else if (m.type === 'devices') {
       const first = !this.online;
@@ -104,6 +108,7 @@ export class HubLink extends EventTarget {
       if (first) this.#emit('ready');
     } else if (m.type === 'signal') {
       const data = await unseal(this.#keys.seal, m.from, this.id, m.sealed);
+      if (this.#ended) return;
       this.dispatchEvent(new CustomEvent(`peer:${data.t}`, { detail: { from: m.from, ...data } }));
     }
   }
@@ -112,9 +117,22 @@ export class HubLink extends EventTarget {
     this.dispatchEvent(new CustomEvent(name, { detail }));
   }
   send(message) {
-    if (this.#ws?.readyState === 1) this.#ws.send(JSON.stringify(message));
+    if (!this.#ended && this.#ws?.readyState === 1) this.#ws.send(JSON.stringify(message));
+  }
+  /** For good: nothing is sent, received or reconnected after this, also not by work already under way. */
+  end() {
+    this.#ended = true;
+    clearTimeout(this.#retry);
+    clearInterval(this.#ping);
+    this.#keys = null;
+    this.devices = [];
+    this.online = false;
+    if (!this.#ws) return;
+    this.#ws.onopen = this.#ws.onmessage = this.#ws.onclose = null;
+    this.#ws.close();
   }
   retryState() {
+    if (this.#ended) return;
     this.#stopped = false;
     this.#ws.onclose = null;
     this.#ws.close();
@@ -133,13 +151,14 @@ export class HubLink extends EventTarget {
 
   /** One at a time: encryption is asynchronous, and the other device must get messages in the order we sent them. */
   signal(to, data) {
-    const sent = this.#out.then(async () =>
-      this.send({ type: 'signal', to, sealed: await seal(this.#keys.seal, this.id, to, data) }),
-    );
+    const sent = this.#out.then(async () => {
+      if (!this.#ended) this.send({ type: 'signal', to, sealed: await seal(this.#keys.seal, this.id, to, data) });
+    });
     this.#out = sent.catch(() => {});
     return sent;
   }
   async notify(ids, news) {
+    if (this.#ended) return;
     const messages = await Promise.all(
       ids.map(async (to) => ({ to, sealed: await seal(this.#keys.seal, this.id, to, news) })),
     );

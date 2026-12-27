@@ -1,4 +1,4 @@
-import { CLOSE, MAX_FILE_NAME, MAX_ITEMS, MAX_NOTIFIED_NAME, SWEEP_EVERY } from './constants.js';
+import { ACCOUNT_CHANNEL, CLOSE, MAX_FILE_NAME, MAX_ITEMS, MAX_NOTIFIED_NAME, SWEEP_EVERY } from './constants.js';
 import { cleanCode, keysFrom, newCode } from './crypto.js';
 import { HubLink } from './hub.js';
 import {
@@ -29,6 +29,7 @@ let lostTarget = ''; // name of the chosen device that was removed
 let unstored = []; // files that wait for a destination and didn't fit in storage
 let outbox = []; // files we offer: { id, name, size, type, at, to: null | [ids], got: [ids], file, unsaved, share }
 const giving = new Map(); // `${item}:${peer}` -> bytes confirmed
+const uploads = new Set(); // an AbortController for each file being sent
 const inbox = new Map(); // `${peer}:${item}` -> { id, peer, from, item, state, have, storeAs, at, problem }
 const partLists = new Map(); // peer -> a list of offers that has not arrived in full
 const running = new Map(); // inbox id -> AbortController
@@ -47,6 +48,7 @@ function h(tag, props = {}, ...children) {
 }
 let toastTimer;
 function toast(message) {
+  if (ended) return;
   $('toast').textContent = message;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
@@ -54,6 +56,7 @@ function toast(message) {
   }, 6000);
 }
 function show(view) {
+  if (ended && view !== 'stopped') return;
   for (const el of document.querySelectorAll('main')) el.hidden = el.id !== `view-${view}`;
   $('open-devices').hidden = view !== 'app';
 }
@@ -83,6 +86,68 @@ async function describeDevice() {
                 : 'Linux PC');
   return { name, kind: mobile ? 'mobile' : 'desktop' };
 }
+
+/* ---------- one account at a time ----------
+   All pages in this browser share one sign-in. When it changes, a page that was opened for another account stops
+   at once. `ended` never goes back to false: work that was waiting for something checks it before going on. */
+let ended = false;
+let heard; // the account another page announced last: an ID, or null for signed out
+const pages = new BroadcastChannel(ACCOUNT_CHANNEL);
+pages.onmessage = ({ data }) => {
+  heard = data;
+  if (account && heard !== account.id) endSession();
+};
+
+function endSession() {
+  if (ended) return;
+  ended = true;
+  hub?.end();
+  for (const controller of [...running.values(), ...uploads]) controller.abort();
+  // Leave nothing of this account in the page. What it saved stays in its own storage.
+  keys = legacy = null;
+  outbox = [];
+  shares = [];
+  unstored = [];
+  for (const map of [inbox, giving, partLists, progressNodes]) map.clear();
+  for (const id of [
+    'sent',
+    'arrivals',
+    'target-list',
+    'device-list',
+    'shares-text',
+    'code',
+    'login',
+    'toast',
+    'status',
+  ])
+    $(id).replaceChildren();
+  $('qr').removeAttribute('src');
+  $('code-panel').hidden = true;
+  keepAwake(false);
+  onStopped(CLOSE.accountChanged);
+}
+
+/** Ask the server who is signed in, for changes no other page told us about. No answer changes nothing. */
+let asking;
+function checkAccount() {
+  if (!account || ended) return;
+  asking ??= fetch('/api/me')
+    .then(async (response) => {
+      if (response.status === 401 || (response.ok && (await response.json()).id !== account.id)) endSession();
+    })
+    .catch(() => {})
+    .finally(() => {
+      asking = null;
+    });
+  return asking;
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) checkAccount();
+});
+addEventListener('focus', checkAccount);
+addEventListener('pageshow', (event) => {
+  if (event.persisted) checkAccount();
+});
 
 /* ---------- start ---------- */
 async function start() {
@@ -117,9 +182,12 @@ async function start() {
     return;
   }
   account = await response.json();
+  if (heard !== undefined && heard !== account.id) return endSession(); // it changed while we asked
+  pages.postMessage(account.id);
   $('login').textContent = account.login;
 
   ({ db, folder } = await openAccount(account.id));
+  if (ended) return;
   await deviceDb.put('kv', account.id, 'account');
   await dropForeignPush();
   legacy = await unclaimedLegacy();
@@ -130,17 +198,19 @@ async function start() {
   }
   defaults = await describeDevice();
   await loadSaved();
+  if (ended) return;
 
   hub = new HubLink(account.id, deviceId, () => defaults);
   hub.addEventListener('devices', render);
   hub.addEventListener('ready', onReady);
-  hub.addEventListener('stopped', ({ detail }) => onStopped(detail));
+  hub.addEventListener('stopped', ({ detail }) => (detail === CLOSE.accountChanged ? endSession() : onStopped(detail)));
   hub.addEventListener('peer:items', onItems);
   hub.addEventListener('peer:want', onWant);
   hub.addEventListener('peer:got', onGot);
   const share = params.get('share');
   if (share === 'ready') sharing = params.get('batch');
   await loadShares();
+  if (ended) return;
   hub.start(chooseKeys);
   setInterval(sweep, SWEEP_EVERY);
 
@@ -154,6 +224,7 @@ async function start() {
 }
 
 async function welcome() {
+  pages.postMessage(null);
   await deviceDb.remove('kv', 'account');
   const waiting = (await deviceDb.all('shared')).filter((s) => isFresh(s));
   $('waiting-shares').hidden = !waiting.length;
@@ -177,7 +248,12 @@ addEventListener('hashchange', async () => {
 /** Work out which pairing code to use, given the fingerprint of the one already in use. */
 async function chooseKeys(keyId) {
   if (await offerLegacy(keyId)) return null;
-  keys = await db.get('kv', 'keys');
+  const found = await findKeys(keyId);
+  keys = ended ? null : found;
+  return keys;
+}
+async function findKeys(keyId) {
+  let keys = await db.get('kv', 'keys');
   if (keyId === null) {
     if (!keys) {
       keys = await keysFrom(newCode());
@@ -215,6 +291,8 @@ async function offerLegacy(keyId) {
     await db.put('kv', true, 'legacyDeclined');
     return false;
   }
+  await checkAccount(); // the question may have been open for a while
+  if (ended) return true;
   await claimLegacy(old, account.id);
   location.reload();
   return true;
@@ -316,6 +394,7 @@ async function forget(entry) {
 
 /** Drop what is older than a day while the page stays open. Transfers under way may finish first. */
 async function sweep() {
+  if (ended) return;
   const old = outbox.filter((item) => !isFresh(item) && !hub.others.some((d) => isGiving(item, d.id)));
   const oldEntries = [...inbox.values()].filter((entry) => !isFresh(entry) && !running.has(entry.id));
   if (old.length) {
@@ -342,7 +421,7 @@ async function sendFiles(files) {
   files = [...files];
   if (!files.length) return;
   await sweep();
-  if (canReach(to)) await offer(files, to);
+  if (!ended && canReach(to)) await offer(files, to);
   else await hold(files, to);
 }
 
@@ -396,7 +475,7 @@ async function offer(files, to) {
   for (const item of items) {
     try {
       await db.put('outbox', item);
-      if (!outbox.includes(item)) await db.remove('outbox', item.id);
+      if (!ended && !outbox.includes(item)) await db.remove('outbox', item.id);
     } catch {
       item.unsaved = true;
     }
@@ -410,6 +489,7 @@ async function loadShares() {
   const all = [...(await deviceDb.all('shared')), ...unstored].sort(inShareOrder);
   for (const share of all) if (!isFresh(share)) await dropShare(share.id);
   const taken = (share) => (sharing && share.batch === sharing) || outbox.some((item) => item.share === share.id);
+  if (ended) return;
   shares = sharesToConfirm(all, account.id, { except: taken });
   renderShares();
 }
@@ -421,6 +501,7 @@ async function dropShare(id) {
 
 async function sendShares(list, to) {
   await sweep();
+  if (ended) return;
   if (!canReach(to)) {
     render();
     return askWhere(to, list.length);
@@ -451,6 +532,7 @@ async function sendSharedNow() {
   const batch = (await deviceDb.all('shared'))
     .sort(inShareOrder)
     .filter((s) => s.batch === sharing && s.account === account.id);
+  if (ended) return;
   await sendShares(batch, EVERYONE);
   sharing = null;
   await loadShares(); // whatever didn't fit now waits in plain sight
@@ -499,12 +581,15 @@ async function onWant({ detail: request }) {
   const key = `${item.id}:${request.from}`;
   const turn = Symbol();
   giving.set(key, { have: 0, turn });
+  const controller = new AbortController();
+  uploads.add(controller);
   render();
   try {
     await give({
       hub,
       request,
       file: item.file,
+      signal: controller.signal,
       onProgress: (have) => {
         if (giving.get(key)?.turn === turn) {
           giving.get(key).have = have;
@@ -515,6 +600,7 @@ async function onWant({ detail: request }) {
   } catch (error) {
     console.info('Sending stopped:', error.code);
   }
+  uploads.delete(controller);
   if (giving.get(key)?.turn === turn) giving.delete(key);
   await sweep();
   render();
@@ -657,6 +743,7 @@ async function discardPart(entry) {
 async function save(entry) {
   try {
     const stored = await (await (await openFolder(folder)).getFileHandle(entry.storeAs)).getFile();
+    if (ended) return;
     const url = URL.createObjectURL(
       new File([stored], entry.item.name, { type: entry.item.type || 'application/octet-stream' }),
     );
@@ -679,7 +766,7 @@ function cancel(entry) {
   setTimeout(
     () =>
       forget(entry).then(() => {
-        if (wasOffered) inbox.set(id, { id, peer, from, item, state: 'offered', have: 0, at: Date.now() });
+        if (wasOffered && !ended) inbox.set(id, { id, peer, from, item, state: 'offered', have: 0, at: Date.now() });
         render();
       }),
     300,
@@ -985,6 +1072,7 @@ $('logout').onclick = async () => {
   const response = await fetch('/auth/logout', { method: 'POST' }).catch(() => null);
   if (!response?.ok) return toast('Could not sign out. Check your internet connection and try again.');
   await deviceDb.remove('kv', 'account');
+  pages.postMessage(null);
   location.reload();
 };
 
@@ -1058,6 +1146,7 @@ async function subscribe() {
     await (await pushManager.getSubscription())?.unsubscribe();
     sub = await pushManager.subscribe(options);
   }
+  if (ended) return;
   await deviceDb.put('kv', account.id, 'pushOwner');
   hub.send({ type: 'push', subscription: sub.toJSON() });
 }

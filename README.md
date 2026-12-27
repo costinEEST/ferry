@@ -133,10 +133,12 @@ Installing is what puts Ferry in Android's share menu. It can take a minute to a
 
 **From the phone or tablet:** in any app, tap **Share** and choose **Ferry**. The file is offered to your other devices straight away.
 
-**When a share waits.** Ferry never drops a shared file without telling you. It keeps the file on the phone and shows **Shared to Ferry, not sent yet**, with a button to send it and one to discard it, when:
+**When a share waits.** Ferry never drops a shared file without telling you. It keeps the file on the phone and shows **Not sent yet**, with a button to send it and one to discard it, when:
 
 - you were signed out when you shared it, so it asks where to send it once you sign in
 - your list was full, so only some of the files fitted
+
+**When a device is removed** while it is chosen under **To**, Ferry asks you to choose again and never sends to everyone instead. Files you add before you choose wait under **Not sent yet**.
 
 **Interrupted downloads** continue from where they stopped, as soon as both devices have Ferry open again.
 
@@ -188,7 +190,7 @@ sequenceDiagram
 | No notifications | Open **Devices** and check that they are on. Then check the browser's and Android's settings for Ferry. |
 | "That GitHub account is not on the list" | Add it to `ALLOWED_GITHUB_LOGINS` and deploy again. |
 | "This site has no GitHub keys yet" | Fill in `.prod.vars` and run `npm run secrets`. If you deleted that file, see [Secrets](#secrets). |
-| "Your sign-in changed" | Someone signed in or out in another tab. Reload to continue. |
+| "Your sign-in changed" | Someone signed in or out in another tab, or your sign-in ended. Reload to continue. |
 | "Pair this device" | Scan the QR code from a paired device. If you have none left, choose **Start again with a new code**. |
 
 **Why the microphone?** Browsers hide a device's local address from web pages, and on some networks that stops the connection. They reveal it to pages that may use the microphone. Ferry turns the microphone off at once and records nothing.
@@ -198,6 +200,7 @@ sequenceDiagram
 - File names and connection details are encrypted with your pairing key (AES-256-GCM). Files are encrypted by WebRTC (DTLS). Because the connection details are sealed, the server can't put itself in the middle.
 - The server can see your GitHub username, device names, which devices are online, when they message each other, and their public IP addresses.
 - The server also delivers the page's code, so you are trusting your own Cloudflare account.
+- All tabs in a browser share one sign-in. When it changes, tabs opened for another account disconnect, stop their transfers and clear what they show.
 - Signing out turns off notifications on that device. Your files and pairing stay in that browser for when you sign in again, and other GitHub accounts can't open them through Ferry. Someone who can use the browser's developer tools could, so clear the site's data on a computer that isn't yours.
 - **If you lose a device,** choose **Devices > Show pairing code > Replace this code**, then pair the others again. To sign it out as well, [change `SESSION_SECRET`](#change-a-secret). That signs out every device.
 

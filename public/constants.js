@@ -48,6 +48,8 @@ export const STUN_SERVERS = ['stun:stun.cloudflare.com:3478', 'stun:stun.l.googl
 
 /* Storage in the browser */
 export const DEVICE_DB = 'ferry-device';
+/** Open pages tell each other here which account is signed in. */
+export const ACCOUNT_CHANNEL = 'ferry-account';
 export const ACCOUNT_DB_PREFIX = 'ferry-account-';
 export const FOLDER_PREFIX = 'incoming-';
 /** Version 1.0 kept everything here, whoever was signed in. */
