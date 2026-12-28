@@ -52,7 +52,7 @@ before(async () => {
   await current.page.locator('#status', { hasText: 'connected' }).waitFor();
 });
 after(async () => {
-  await browsers?.stop(passed < 2);
+  await browsers?.stop(passed < 3);
   await server?.stop();
 });
 
@@ -79,6 +79,22 @@ test('version 1.2.0 gets texts and captions as files, and what it sends arrives 
   assert.equal(await download(current.page, 'a.txt'), 'from the old page');
   assert.equal(await current.page.locator('#arrivals li.text').count(), 0, 'a name does not make it a text');
   await old.page.locator('#sent .detail', { hasText: 'delivered to' }).waitFor();
+  assert.deepEqual(browsers.problems, []);
+  passed++;
+});
+
+test('a page of version 1.2.0 is told to reload instead of being tested', async () => {
+  const { page } = current;
+  await page.getByText('Connection details').click();
+  await page
+    .locator('#connections')
+    .getByRole('button', { name: /^Test connection/ })
+    .click();
+  await page.locator('#connections .note', { hasText: 'Ferry needs a reload there' }).waitFor();
+  assert.equal(await page.locator('#connections .problem').count(), 0, 'it is not a failure');
+  assert.deepEqual(await old.page.locator('.problem:visible').allTextContents(), [
+    'Ferry was updated on another device. Reload this page to get the new version.',
+  ]);
   assert.deepEqual(browsers.problems, []);
   passed++;
 });

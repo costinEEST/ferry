@@ -1,5 +1,8 @@
 // Values shared by the page, the service worker, the Worker and the tests. No imports and no side effects.
 
+/** The same as in package.json. */
+export const VERSION = '1.5.0';
+
 export const SECOND = 1000;
 export const MINUTE = 60 * SECOND;
 export const DAY = 24 * 60 * MINUTE;
@@ -58,8 +61,11 @@ export const CLOSE = {
 /* Connection to the hub */
 /** The server closes the connection on a longer message. */
 export const MAX_MESSAGE = 64 * 1024;
-/** What a page understands. 1: a list of files is one message. 2: it can come in parts. */
-export const PROTOCOL = 2;
+/** What a page understands. 1: a list of files is one message. 2: it can come in parts. 3: it answers a
+    connection test. */
+export const PROTOCOL = 3;
+export const LISTS_IN_PARTS = 2;
+export const ANSWERS_TESTS = 3;
 /** A longer list of files is sent in parts. Encryption and base64 add about a third. */
 export const MAX_OFFER_BYTES = 40 * 1024;
 export const PING_EVERY = 20 * SECOND;
@@ -75,6 +81,15 @@ export const WINDOW = 8 * 1024 * 1024;
 export const CONNECT_TIMEOUT = 15 * SECOND;
 export const STALL_TIMEOUT = 20 * SECOND;
 export const LINGER = 1500;
+/** How often the page asks the browser about the connection while something moves. */
+export const LOOK_EVERY = SECOND;
+/* Testing a connection: a few small messages and nothing else. */
+export const TEST_PINGS = 5;
+/** After a test, on the device that asked. The one that answers allows a bit less, as its clock starts elsewhere. */
+export const TEST_PAUSE = 5 * SECOND;
+export const TEST_ANSWER_PAUSE = 3 * SECOND;
+/** From start to end, whatever happens. */
+export const TEST_TIMEOUT = 20 * SECOND;
 // STUN only tells a device its own public address. Files never pass through it.
 export const STUN_SERVERS = ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'];
 

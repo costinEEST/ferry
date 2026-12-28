@@ -77,10 +77,17 @@
       <ul id="arrivals" class="cargo"></ul>
       <p id="no-arrivals" class="empty"></p>
       <details id="trouble">
-        <summary>Devices can't connect?</summary>
-        <p>Both devices need Ferry open and must be on the same Wi-Fi or hotspot. Guest Wi-Fi often blocks devices from reaching each other.</p>
+        <summary>Connection details</summary>
+        <p id="own-connection"></p>
+        <ul id="connections"></ul>
+        <h3>If devices can't connect</h3>
+        <p>Both devices need Ferry open and should be on the same Wi-Fi or hotspot. Guest Wi-Fi often blocks devices from reaching each other.</p>
         <p>On a phone hotspot, browsers hide your local address, which can stop the connection. Allowing the microphone lifts that limit. Ferry turns it off at once and records nothing. Do this on both devices.</p>
-        <button type="button" id="local-access" class="plain">Allow local connections</button>
+        <div class="actions">
+          <button type="button" id="local-access" class="plain">Allow local connections</button>
+          <button type="button" id="copy-details" class="plain">Copy details</button>
+        </div>
+        <p class="aside">The copied text has no names, addresses or keys. Ferry forgets all of this when you close the page.</p>
       </details>
     </section>
   </main>

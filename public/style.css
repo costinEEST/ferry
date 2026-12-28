@@ -483,6 +483,15 @@ legend {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.crossing > .way {
+  grid-column: 1 / -1;
+  max-width: none;
+  color: var(--quiet);
+  font-variant-numeric: tabular-nums;
+}
+.crossing > .way:empty {
+  display: none;
+}
 .route {
   position: relative;
   height: 1.9rem;
@@ -531,6 +540,45 @@ summary {
 }
 details p {
   margin: 0.6rem 0;
+}
+details h3 {
+  margin: 1.4rem 0 0;
+}
+#connections {
+  list-style: none;
+}
+#connections > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.15rem 1rem;
+  align-items: center;
+  padding: 0.8rem 0;
+  border-top: 1px solid var(--line);
+}
+#connections p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+#connections .note {
+  grid-column: 1 / -1;
+}
+#connections dl {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 0.1rem 1rem;
+  margin: 0.4rem 0 0;
+  font-size: 0.9375rem;
+}
+#connections dt {
+  color: var(--quiet);
+}
+#connections dd {
+  margin: 0;
+}
+[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: default;
 }
 
 dialog {

@@ -166,6 +166,20 @@ The destination never gets wider by itself. When a share for one device expires 
 
 **Interrupted downloads** continue from where they stopped, as soon as both devices have Ferry open again.
 
+### See how your devices are connected
+
+While a file moves, a line under it shows the way it takes and how fast: "Direct, same network, 38 MB/s, about 2 min left".
+
+Open **Connection details** on the page for more. For each of your other devices it shows whether Ferry is open there, the last connection, its delay and speed, and what went wrong last. **Test connection** connects to a device that has Ferry open, sends five tiny messages and closes again. It touches no files and needs no other step on that device.
+
+**Copy details** puts all of this on the clipboard as plain text, for a bug report.
+
+| Word | Meaning |
+|---|---|
+| Direct, same network | Both devices used an address of the same local network |
+| Direct | The devices reached each other without anything in between. It may still be the same network: browsers often hide the addresses that would show it |
+| Not known | The browser didn't say |
+
 ## How it works
 
 ```mermaid
@@ -218,7 +232,15 @@ sequenceDiagram
 
 | What you see | What to do |
 |---|---|
-| "Couldn't reach the other device" | Check that both devices are on the same Wi-Fi or hotspot and not on guest Wi-Fi. Then open **Devices can't connect?** and choose **Allow local connections** on both. See below for why it asks for the microphone. |
+| "No direct connection could be made" | Use the same Wi-Fi or hotspot on both devices, not guest Wi-Fi. If Ferry suggests it, open **Connection details** and choose **Allow local connections** on both. See below for why it asks for the microphone. |
+| "The other device didn't answer" | Its page is probably asleep. Look at Ferry there with the screen on, or reload it. |
+| "This device lost its connection to Ferry's server" | Check the internet connection on this device. The devices need it to find each other. |
+| "The connection ended early" | Someone cancelled it, or a device went to sleep or changed networks. Keep Ferry open and the screen on, then try again. A file continues where it stopped. |
+| "The connection was made, but then nothing came through" | The same. If it happens again, move closer to the Wi-Fi or use a hotspot. |
+| "Ferry is not open there any more" | Open Ferry on the other device. |
+| "Ferry needs a reload there" | The page on the other device is from before version 1.5. Reload it. |
+| "The other device has just done a test" | Wait a few seconds. |
+| "This device had no address to offer" | Check its network connection. A VPN or a browser extension can also cause this. |
 | Chrome or macOS asks to find devices on your local network | Allow it. On a Mac you can change it in **System Settings > Privacy & Security > Local Network**. |
 | Ferry isn't in the share menu | Install it from Chrome's menu, open it once, and wait a minute. |
 | "This list is too long for the older version of Ferry" | The other device still has a page open from before an update. Reload Ferry there. |
@@ -234,6 +256,7 @@ sequenceDiagram
 
 - File names and connection details are encrypted with your pairing key (AES-256-GCM). Files are encrypted by WebRTC (DTLS). Because the connection details are sealed, the server can't put itself in the middle.
 - The server can see your GitHub username, device names, which devices are online, when they message each other, and their public IP addresses.
+- **Connection details** stay in the memory of the page. They are never sent anywhere, and are gone when you close the page or sign out. **Copy details** leaves out names, addresses, files and keys.
 - The server also delivers the page's code, so you are trusting your own Cloudflare account.
 - All tabs in a browser share one sign-in. When it changes, tabs opened for another account disconnect, stop their transfers and clear what they show.
 - Signing out turns off notifications on that device. Your files and pairing stay in that browser for when you sign in again, and other GitHub accounts can't open them through Ferry. Someone who can use the browser's developer tools could, so clear the site's data on a computer that isn't yours.
@@ -336,7 +359,7 @@ npm run test:e2e                  # browser tests, about two minutes
 |---|---|
 | `test/unit` | The rules for folders, offers, shares and expiry, encryption, sessions, storage for each account |
 | `test/server` | The real Worker and Durable Object: access rules, accounts kept apart, pairing, limits, push |
-| `test/e2e` | Separate browsers as separate devices: accounts, the share menu, text and links, folders (the zip files are opened with `unzip`), data between this version's page and that of 1.2.0, a browser that updates from 1.2.0 with its service worker and stored data, a large file that is cut off and resumes, notifications, blocked networks |
+| `test/e2e` | Separate browsers as separate devices: accounts, the share menu, text and links, folders (the zip files are opened with `unzip`), connection details and tests, data between this version's page and that of 1.2.0, a browser that updates from 1.2.0 with its service worker and stored data, a large file that is cut off and resumes, notifications, blocked networks |
 
 GitHub and the push service are replaced by stand-ins, so the tests need no keys. GitHub Actions runs everything on each pull request and on `main`.
 
@@ -366,6 +389,7 @@ The tests can't stand in for real Wi-Fi, a real hotspot or a real Android share 
 | `public/crypto.js` | Pairing codes and encryption |
 | `public/hub.js` | The page's connection to the hub |
 | `public/folders.js`, `public/zipper.js` | Reading a folder, and the worker that packs it into a zip file |
+| `public/connection.js` | Reading how two devices are connected, and saying it in plain words |
 | `public/transfer.js`, `public/disk.js` | Direct transfer, resuming, writing to disk |
 | `public/sw.js` | Share menu, notifications, offline shell |
 | `scripts/setup.mjs` | Creates the keys |
