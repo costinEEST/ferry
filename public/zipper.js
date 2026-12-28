@@ -1,13 +1,15 @@
 // Worker: packs a folder into one zip archive in this browser's private storage. Files are read and written in small
 // pieces, so neither a large file nor the archive is ever in memory.
-import { isPacked } from './folders.js';
+import { isPacked, isSafePath } from './folders.js';
 import { openFolder } from './store.js';
-import { configure, ZipWriter } from './vendor/zip-2.29.0.js';
+import { configure, ERR_DUPLICATED_NAME, ZipWriter } from './vendor/zip-2.29.0.js';
 
 // Ferry's security policy allows no workers from other addresses, and this is a worker already. Compressing is done
 // by the browser itself (CompressionStream).
 configure({ useWebWorkers: false });
 
+const UNSAFE = 'Unsafe path';
+const REASONS = { [UNSAFE]: 'name', [ERR_DUPLICATED_NAME]: 'clash' };
 const stopping = new AbortController();
 self.onmessage = ({ data }) => (data.stop ? stopping.abort() : pack(data));
 
@@ -38,13 +40,17 @@ async function pack({ list, folder, storeAs }) {
     for (const { path: name, file } of list) {
       stopping.signal.throwIfAborted();
       path = name;
+      if (!isSafePath(name)) throw new Error(UNSAFE);
       if (!file) {
         await zip.add(name, null, { directory: true });
         continue;
       }
       let size = 0;
       const counter = new TransformStream({
-        transform(bytes, controller) {
+        async transform(bytes, controller) {
+          // Let messages in, or a request to stop would wait for the whole file.
+          if (Date.now() - told > 100) await new Promise((resolve) => setTimeout(resolve));
+          stopping.signal.throwIfAborted();
           size += bytes.length;
           have += bytes.length;
           if (Date.now() - told > 100) {
@@ -57,7 +63,7 @@ async function pack({ list, folder, storeAs }) {
       await zip.add(
         name,
         { readable: file.stream().pipeThrough(counter), size: file.size },
-        { lastModDate: new Date(file.lastModified), level: isPacked(name) ? 0 : 6, signal: stopping.signal },
+        { lastModDate: new Date(file.lastModified), level: isPacked(name) ? 0 : 6 },
       );
       if (size !== file.size) throw new DOMException('Not the size it had', 'NotReadableError');
     }
@@ -76,6 +82,8 @@ async function pack({ list, folder, storeAs }) {
     }
     if (stopping.signal.aborted) return postMessage({ error: 'cancelled' });
     if (error.name === 'QuotaExceededError') diskProblem ??= 'full';
-    postMessage(diskProblem || !path ? { error: diskProblem ?? 'disk' } : { error: 'changed', path });
+    postMessage(
+      diskProblem || !path ? { error: diskProblem ?? 'disk' } : { error: REASONS[error.message] ?? 'changed', path },
+    );
   }
 }

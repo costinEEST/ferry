@@ -15,6 +15,7 @@ import {
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { after, before, test } from 'node:test';
+import { configure, Uint8ArrayReader, ZipReader } from '../../public/vendor/zip-2.29.0.js';
 import { PHONE, pairingCode, ready, signIn, signOut, startBrowsers, waitForProgress } from '../helpers/browser.mjs';
 import { connect, OWNER, startServer } from '../helpers/server.mjs';
 
@@ -41,7 +42,7 @@ before(async () => {
   await laptop.page.locator('#status', { hasText: 'connected' }).waitFor();
 });
 after(async () => {
-  await browsers?.stop(passed < 11);
+  await browsers?.stop(passed < 17);
   await server?.stop();
 });
 
@@ -120,6 +121,22 @@ async function tidy() {
         .click();
   await untilStored(laptop.page, 0);
 }
+/** Private storage that is there but can't be read, until it `works` again. It has to survive a reload. */
+const breakStorage = (context) =>
+  context.addInitScript(() => {
+    const real = FileSystemFileHandle.prototype.getFile;
+    FileSystemFileHandle.prototype.getFile = async function () {
+      if (localStorage.getItem('broken')) throw new DOMException('Busy', 'NotReadableError');
+      return real.call(this);
+    };
+  });
+const storageWorks = (page, works) =>
+  page.evaluate((yes) => (yes ? localStorage.removeItem('broken') : localStorage.setItem('broken', '1')), works);
+const records = (page) =>
+  page.evaluate(async () => {
+    const { db, waitingShares } = await ferry();
+    return [...(await db.all('outbox')), ...(await waitingShares())].filter((thing) => thing.storeAs).length;
+  });
 /** Send only to a third device from now on. Returns how the phone's owner removes it. */
 async function chooseTablet(page) {
   const tablet = await connect(server.base, OWNER);
@@ -438,6 +455,240 @@ test('a folder has its place in the list, and its archive goes after a day', asy
   });
   await page.locator('#sent li').first().waitFor({ state: 'detached' });
   await untilStored(page, 0);
+  passed++;
+});
+
+test('an archive that cannot be read for a moment is kept, and still arrives', async () => {
+  const { page } = laptop;
+  await breakStorage(laptop.context);
+  await drop(page, [folderOf('Kept', { a: 'kept' })]);
+  await sentRow(page, 'Kept.zip').waitFor();
+  await drop(page, [folderOf('Also kept', { a: '1' })]);
+  await sentRow(page, 'Also kept.zip').waitFor();
+  await phone.page.getByRole('button', { name: 'Download Also kept.zip' }).waitFor();
+  await storageWorks(page, false);
+  for (let i = 0; i < 2; i++) {
+    await page.reload();
+    await sentRow(page, 'Also kept.zip').filter({ hasText: 'can’t be read right now' }).waitFor();
+    await sentRow(page, 'Kept.zip').filter({ hasText: 'can’t be read right now' }).nth(1).waitFor();
+    await page.waitForTimeout(300); // for the cleaning up after the start
+    assert.deepEqual([await records(page), (await stored(page)).length], [2, 2]);
+  }
+  await shot(page, 'folder-unread');
+  await page.getByRole('button', { name: 'Remove Also kept.zip' }).click();
+  await untilStored(page, 1);
+
+  await page.locator('#status', { hasText: 'connected' }).waitFor();
+  await phone.page.getByRole('button', { name: 'Download Kept.zip' }).click();
+  await phone.page.getByText('can’t read this file right now. What has arrived is kept').waitFor();
+  const downloading = phone.page.waitForEvent('download');
+  await storageWorks(page, true);
+  await page.getByRole('button', { name: 'Try again Kept.zip' }).click();
+  assert.equal(readFileSync(join(unzip(await (await downloading).path()), 'Kept/a'), 'utf8'), 'kept');
+  await tidy();
+  passed++;
+});
+
+test('the same while it waits under “Not sent yet”, and one that is really gone is forgotten', async () => {
+  const { page } = laptop;
+  const removeTablet = await chooseTablet(page);
+  await pause(page);
+  await drop(page, [folderOf('Waiting', { a: '1' })]);
+  removeTablet();
+  await page.getByText('Tablet was removed. Choose where to send.').waitFor();
+  await goOn(page);
+  await page.locator('#shares-text', { hasText: 'Waiting.zip' }).waitFor();
+  await storageWorks(page, false);
+  await page.reload();
+  await page.locator('#shares-text', { hasText: 'Waiting.zip can’t be read right now' }).waitFor();
+  await page.locator('#status', { hasText: 'connected' }).waitFor();
+  await page.waitForTimeout(300);
+  assert.deepEqual([await records(page), (await stored(page)).length], [1, 1]);
+  await page.locator('.target', { hasText: 'All devices' }).click();
+  await page.locator('#send-shares').click();
+  await page.getByText('so it still waits here').waitFor();
+  assert.equal(await phone.page.getByText('Waiting.zip').count(), 0);
+  await storageWorks(page, true);
+  await page.locator('#shares-text', { hasText: /^Not sent yet: Waiting\.zip$/ }).waitFor();
+  await page.locator('#send-shares').click();
+  await phone.page.getByRole('button', { name: 'Download Waiting.zip' }).waitFor();
+
+  await page.evaluate(async () => {
+    const { folder, openFolder } = await ferry();
+    const dir = await openFolder(folder);
+    for await (const name of dir.keys()) await dir.removeEntry(name);
+  });
+  await page.reload();
+  await ready(page);
+  await phone.page.getByRole('button', { name: 'Download Waiting.zip' }).waitFor({ state: 'detached' });
+  assert.equal(await records(page), 0);
+  passed++;
+});
+
+test('nothing is deleted when the records cannot be read, or what arrived cannot be opened', async () => {
+  const { page } = phone;
+  await breakStorage(phone.context);
+  await page.reload();
+  await ready(page);
+  const before = (await stored(page)).length;
+  await laptop.page.setInputFiles('#picker', [{ name: 'got.txt', mimeType: 'text/plain', buffer: Buffer.from('x') }]);
+  await download(page, 'got.txt');
+  await laptop.page.getByRole('button', { name: 'Send text or a link' }).click();
+  await laptop.page.locator('#text').fill('words that arrived');
+  await laptop.page.locator('#text-dialog button[type=submit], #send-text').first().click();
+  await page.getByText('words that arrived').waitFor();
+  await storageWorks(page, false);
+  await page.getByRole('button', { name: 'Save again got.txt' }).click();
+  await page.locator('#arrivals .problem', { hasText: 'It has arrived, but can’t be read right now' }).waitFor();
+  await page.reload();
+  await page.locator('#arrivals .problem', { hasText: 'It has arrived, but can’t be read right now' }).waitFor();
+  assert.equal((await stored(page)).length, before + 2);
+  await storageWorks(page, true);
+  await page.getByText('words that arrived').waitFor();
+  await download2(page);
+
+  // A file that nothing refers to, while the records can't be read: it could be anything, so it stays.
+  await page.evaluate(async () => {
+    const { folder, openFolder } = await ferry();
+    await (await openFolder(folder)).getFileHandle('orphan', { create: true });
+  });
+  const count = (await stored(page)).length;
+  const seen = browsers.problems.length;
+  await page.context().addInitScript(() => {
+    const real = IDBObjectStore.prototype.getAll;
+    IDBObjectStore.prototype.getAll = function (...args) {
+      if (this.name === 'shared' && localStorage.getItem('no-records')) throw new DOMException('Busy', 'UnknownError');
+      return real.apply(this, args);
+    };
+  });
+  await page.evaluate(() => localStorage.setItem('no-records', '1'));
+  await page.reload();
+  await page.waitForTimeout(1500);
+  assert.equal((await stored(page)).length, count);
+  browsers.problems.splice(seen); // the page may complain about it
+  await page.evaluate(() => localStorage.removeItem('no-records'));
+  await page.reload();
+  await ready(page);
+  await untilStored(page, count - 1);
+  await tidy();
+  passed++;
+
+  async function download2(page) {
+    const [file] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByRole('button', { name: 'Save again got.txt' }).click(),
+    ]);
+    assert.equal(file.suggestedFilename(), 'got.txt');
+  }
+});
+
+test('an archive that cannot be read half way is not thrown away by the other device', async () => {
+  const content = randomBytes(40e6);
+  await drop(laptop.page, [folderOf('Half', { 'data.bin': content })]);
+  await sentRow(laptop.page, 'Half.zip').waitFor({ timeout: 30_000 });
+  await laptop.page.evaluate(() => {
+    const real = Blob.prototype.arrayBuffer;
+    let reads = 0;
+    globalThis.isBad = true;
+    Blob.prototype.arrayBuffer = async function () {
+      if (this.size > 1000 && ++reads > 3 && globalThis.isBad) throw new DOMException('Busy', 'NotReadableError');
+      return real.call(this);
+    };
+  });
+  await phone.page.getByRole('button', { name: 'Download Half.zip' }).click();
+  await phone.page.getByText('can’t read this file right now. What has arrived is kept').first().waitFor();
+  const downloading = phone.page.waitForEvent('download');
+  await laptop.page.evaluate(() => {
+    globalThis.isBad = false;
+  });
+  const out = unzip(await (await downloading).path());
+  assert.ok(readFileSync(join(out, 'Half/data.bin')).equals(content));
+  await tidy();
+  passed++;
+});
+
+test('names that mean something else on Windows are safe in the archive', async () => {
+  const { page } = laptop;
+  await page.evaluate(() => {
+    const file = (name) => ({ name, kind: 'file', getFile: async () => new File([name], name) });
+    const folder = (name, inside) => ({
+      name,
+      kind: 'directory',
+      async *values() {
+        yield* inside;
+      },
+    });
+    const drive = folder('D:', [file('E:run.exe'), file('10:30 notes.txt')]);
+    window.showDirectoryPicker = async () => folder('C:', [drive, file('..\\..\\up.txt'), folder('..', [])]);
+  });
+  await page.getByRole('button', { name: 'Choose a folder' }).click();
+  const button = phone.page.getByRole('button', { name: /^Download C.*\.zip/ });
+  const [file] = await Promise.all([phone.page.waitForEvent('download'), button.click()]);
+  const path = await file.path();
+  const expected = ['C_/', 'C_/.._.._up.txt', 'C_/D_/', 'C_/D_/10:30 notes.txt', 'C_/D_/E_run.exe', 'C_/_/'];
+  assert.deepEqual(execFileSync('unzip', ['-Z1', path], { encoding: 'utf8' }).trim().split('\n').sort(), expected);
+  configure({ useWebWorkers: false });
+  const reader = new ZipReader(new Uint8ArrayReader(new Uint8Array(readFileSync(path))));
+  assert.deepEqual((await reader.getEntries()).map((entry) => entry.filename).sort(), expected);
+  await tidy();
+
+  // The worker checks again, whatever it is given.
+  const answers = await page.evaluate(async () => {
+    const { makeArchive } = await import('/folders.js');
+    const { folder } = await ferry();
+    const file = new File(['x'], 'x');
+    const paths = ['C:/a', '/a', '../a', 'a//b', 'a\\b', 'a/./b'];
+    const lists = [
+      ...paths.map((path) => [{ path, file }]),
+      [
+        { path: 'a', file },
+        { path: 'a', file },
+      ],
+    ];
+    const codes = [];
+    for (const list of lists)
+      await makeArchive(list, {
+        folder,
+        storeAs: 'refused',
+        signal: new AbortController().signal,
+        onProgress() {},
+      }).then(
+        () => codes.push('written'),
+        (error) => codes.push(error.code),
+      );
+    return codes;
+  });
+  assert.deepEqual(answers, [...Array(6).fill('name'), 'clash']);
+  await page.reload();
+  await ready(page);
+  await untilStored(page, 0);
+  passed++;
+});
+
+test('cancelling again and again while the file is being looked at is safe', async () => {
+  // Stopping the worker by force made Chrome's page process crash now and then.
+  const { page } = laptop;
+  const root = slowFolder('Again');
+  for (let i = 0; i < 6; i++) {
+    await drop(page, [root]);
+    await page.waitForFunction(() => document.querySelector('#preparing progress')?.value > 0.005);
+    const started = Date.now();
+    await page.getByRole('button', { name: 'Cancel Again.zip' }).click();
+    await page.evaluate(async () => {
+      const { folder, openFolder } = await ferry();
+      for (let left = 1; left; ) {
+        left = 0;
+        for await (const handle of (await openFolder(folder)).values()) {
+          left++;
+          await handle.getFile().then(
+            (file) => file.size,
+            () => {},
+          );
+        }
+      }
+    });
+    assert.ok(Date.now() - started < 2500, 'the worker stopped by itself, before the page does it by force');
+  }
   passed++;
 });
 

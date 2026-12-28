@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { MAX_FILE_NAME, MAX_FOLDER_FILES } from '../../public/constants.js';
+import * as folders from '../../public/folders.js';
 import {
   folderProblem,
   fromEntry,
@@ -99,7 +100,11 @@ test('no name in an archive points outside its folder', async () => {
     ['.hidden', '.hidden'],
     ['..\\..\\evil.exe', '.._.._evil.exe'],
     ['/etc/passwd', '_etc_passwd'],
-    ['C:\\x', 'C:_x'],
+    ['C:\\x', 'C__x'],
+    ['C:', 'C_'],
+    ['c:evil.exe', 'c_evil.exe'],
+    ['10:30 notes.txt', '10:30 notes.txt'],
+    ['Re: plans', 'Re: plans'],
   ])
     assert.equal(safePart(name), expected);
   const list = await read(fromEntry(entry('..', [['..', [['../x', '1']]]])));
@@ -173,4 +178,116 @@ test('the zip library writes archives that need ZIP64, and other tools read them
   const names = execFileSync('unzip', ['-Z1', path], { encoding: 'utf8', maxBuffer: 1e8 }).trim().split('\n');
   assert.equal(names.length, COUNT);
   assert.equal(names.at(-1), `Top/${COUNT - 1}/`);
+});
+
+/** A folder with `n` files, which says how many were asked for. `after` is called with each number. */
+function endless(n, after = () => {}) {
+  const seen = { handles: 0, entries: 0 };
+  const name = (i) => `${i}.txt`;
+  const file = new File(['x'], 'x');
+  return {
+    seen,
+    handle: {
+      name: 'Top',
+      async *values() {
+        for (let i = 0; i < n; i++) {
+          after(++seen.handles);
+          yield { name: name(i), kind: 'file', getFile: async () => file };
+        }
+      },
+    },
+    entry: {
+      name: 'Top',
+      createReader: () => ({
+        readEntries(resolve) {
+          const from = seen.entries;
+          seen.entries = Math.min(n, from + 100);
+          after(seen.entries);
+          resolve(
+            Array.from({ length: seen.entries - from }, (_, i) => ({
+              name: name(from + i),
+              isFile: true,
+              file: (done) => done(file),
+            })),
+          );
+        },
+      }),
+    },
+  };
+}
+
+test('looking through a folder stops right at the limit, and right after Cancel', async () => {
+  const code = (expected) => (error) => error.code === expected;
+  const large = endless(MAX_FOLDER_FILES * 2);
+  await assert.rejects(read(fromHandle(large.handle)), code('many'));
+  assert.equal(large.seen.handles, MAX_FOLDER_FILES + 1);
+  await assert.rejects(read(fromEntry(large.entry)), code('many'));
+  assert.ok(large.seen.entries <= MAX_FOLDER_FILES + 100, `${large.seen.entries}`);
+
+  for (const kind of ['handle', 'entry']) {
+    const controller = new AbortController();
+    const one = endless(1000, (n) => n >= 3 && controller.abort());
+    await assert.rejects(
+      read((kind === 'handle' ? fromHandle : fromEntry)(one[kind]), controller.signal),
+      code('cancelled'),
+    );
+    assert.equal(one.seen.handles + one.seen.entries, kind === 'handle' ? 3 : 100);
+  }
+});
+
+const chosen = (paths) =>
+  fromFiles(paths.map((path) => Object.defineProperty(new File(['x'], 'x'), 'webkitRelativePath', { value: path })));
+
+test('the limit counts what is in the folder, not the folder itself', async () => {
+  const names = (n) => Array.from({ length: n }, (_, i) => `Top/${i}`);
+  for (const make of [
+    (n) => fromHandle(endless(n).handle),
+    (n) => fromEntry(endless(n).entry),
+    (n) => chosen(names(n)),
+  ]) {
+    assert.equal((await read(make(MAX_FOLDER_FILES))).length, MAX_FOLDER_FILES + 1);
+    await assert.rejects(read(make(MAX_FOLDER_FILES + 1)), { code: 'many' });
+  }
+});
+
+test('two different things never become one in the archive', async () => {
+  for (const content of [
+    [
+      ['a_b', [['x', '1']]],
+      ['a\\b', [['y', '2']]],
+    ], // two folders
+    [
+      ['a_b', '1'],
+      ['a\\b', '2'],
+    ], // two files
+    [
+      ['a_b', '1'],
+      ['a\\b', []],
+    ], // a file and a folder
+    [
+      ['a_b', []],
+      ['a\\b', '1'],
+    ],
+  ]) {
+    const clash = (error) => {
+      assert.equal(error.code, 'clash');
+      assert.match(
+        folderProblem(error),
+        /^Two files or folders in “Top” would have the same name in the zip, “a_b”\. Rename one/,
+      );
+      return true;
+    };
+    await assert.rejects(read(fromEntry(entry('Top', content))), clash);
+    await assert.rejects(read(fromHandle(handle('Top', content))), clash);
+  }
+  await assert.rejects(read(chosen(['Top/a_b/x', 'Top/a\\b/y'])), { code: 'clash' });
+  await assert.rejects(read(chosen(['Top/a_b', 'Top/a\\b/y'])), { code: 'clash' });
+  assert.equal((await read(chosen(['Top/a/x', 'Top/b/x', 'Top/a/y']))).length, 6);
+});
+
+test('only paths that stay in the folder are written', () => {
+  for (const path of ['Top/', 'Top/a.txt', 'Top/10:30.txt', 'Top/Re: plans/x', 'Top/...'])
+    assert.ok(folders.isSafePath(path), path);
+  for (const path of ['', '/', '/etc', 'a//b', 'a/../b', '..', './a', 'C:', 'C:/a', 'Top/c:a', 'a\\b', 'a\0b', 'Top//'])
+    assert.ok(!folders.isSafePath(path), JSON.stringify(path));
 });

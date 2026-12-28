@@ -8,11 +8,13 @@ import {
   PROTOCOL,
   PUSH_LOCK,
   PUSH_LOCK_TIMEOUT,
+  REOPEN_AFTER,
   SWEEP_EVERY,
 } from './constants.js';
 import { cleanCode, keysFrom, newCode } from './crypto.js';
 import {
   checkSpace,
+  FolderError,
   filesAndFolders,
   folderProblem,
   fromFiles,
@@ -421,8 +423,8 @@ $('reset').onclick = $('replace').onclick = startAgain;
 /* ---------- saved state ---------- */
 async function loadSaved() {
   for (const item of await db.all('outbox')) {
-    if (item.storeAs) item.file = await storedFile(item).catch(() => null);
-    if (isFresh(item) && item.file) outbox.push(item);
+    const state = item.storeAs && isFresh(item) ? await openArchive(item) : 'open';
+    if (isFresh(item) && state !== 'gone') outbox.push(item);
     else db.remove('outbox', item.id);
   }
   outbox.sort(inOutboxOrder); // newest first, as before the page closed
@@ -435,11 +437,77 @@ async function loadSaved() {
     inbox.set(entry.id, entry);
     if (entry.state === 'saved' && isText(entry.item)) await readText(entry);
   }
-  clearLeftovers();
+  clearLeftovers().catch((error) => console.info('Nothing was cleared:', error)); // the records can't be read now
+  if (hasUnread()) tryLater();
 }
-/** Whether something still needs a file in private storage. */
+
+/* An archive that can't be opened may be gone, or something is only in the way for a moment. Only when it is gone may
+   Ferry forget it. Otherwise it stays, also on the lists of other devices: they would delete what they already have. */
+async function openArchive(thing) {
+  try {
+    thing.file = await storedFile(thing);
+    return 'open';
+  } catch (error) {
+    thing.file = null;
+    if (error.name === 'NotFoundError') return 'gone';
+    console.info('Not readable now:', error);
+    return 'unread';
+  }
+}
+const isUnread = (thing) => Boolean(thing.storeAs && !thing.file);
+const hasUnread = () => outbox.some(isUnread) || shares.some(isUnread) || [...inbox.values()].some((e) => e.isUnread);
+let reopenTries = 0;
+let reopenTimer;
+function tryLater() {
+  if (ended || reopenTimer) return;
+  const pause = REOPEN_AFTER[Math.min(reopenTries++, REOPEN_AFTER.length - 1)];
+  reopenTimer = setTimeout(() => {
+    reopenTimer = undefined;
+    reopen();
+  }, pause * 1000);
+}
+let reopening;
+/** Open again what could not be opened before. */
+const reopen = () => {
+  reopening ??= reopenAll()
+    .catch((error) => console.info('Not readable now:', error))
+    .finally(() => {
+      reopening = undefined;
+    });
+  return reopening;
+};
+async function reopenAll() {
+  if (ended || !hasUnread()) return;
+  if (!hub) return tryLater(); // still starting
+  let isChanged = false;
+  for (const item of outbox.filter(isUnread)) {
+    const state = await openArchive(item);
+    if (ended) return;
+    if (state === 'unread' || !outbox.includes(item)) continue;
+    isChanged = true;
+    if (state === 'open') continue;
+    outbox = outbox.filter((other) => other !== item);
+    toast(`${item.name} is no longer stored here. Add the folder again.`);
+    await dropCopies(item);
+  }
+  for (const entry of [...inbox.values()].filter((e) => e.isUnread && isText(e.item))) await readText(entry);
+  if (ended) return;
+  if (shares.some(isUnread)) await loadShares();
+  if (isChanged) shareOutbox(); // a device that was told to wait asks again
+  render();
+  if (hasUnread()) tryLater();
+}
+async function tryNow() {
+  reopenTries = 0;
+  await reopen();
+  if (!ended && hasUnread()) toast('It still can’t be read. Ferry keeps trying.');
+}
+
+/** Whether something still needs a file in private storage. The lists of this page come last: a share is on them
+    before its record goes. */
 async function isNeeded(storeAs) {
-  const kept = [...inbox.values(), ...outbox, ...unstored, ...(await db.all('outbox')), ...(await waitingShares())];
+  const records = [...(await waitingShares()), ...(await db.all('outbox')), ...(await db.all('inbox'))];
+  const kept = [...records, ...inbox.values(), ...outbox, ...unstored];
   return kept.some((thing) => thing.storeAs === storeAs);
 }
 /** Delete the files that nothing refers to any more. A page that is just closing can still hold an archive it was
@@ -455,7 +523,7 @@ async function clearLeftovers() {
   for (const name of names)
     if (!(await isNeeded(name)))
       whileMaking(name, async () => {
-        if (!ended && !(await isNeeded(name))) await removeArchive(own, name);
+        if (!(await isNeeded(name)) && !ended) await removeArchive(own, name);
       }).catch(() => {});
 }
 async function forget(entry) {
@@ -477,6 +545,7 @@ async function sweep() {
   for (const item of old) await dropCopies(item);
   await loadShares();
   if (old.length || oldEntries.length) render();
+  reopen();
 }
 
 /* ---------- sending ---------- */
@@ -613,20 +682,19 @@ async function allWaiting() {
   for (const share of all) {
     // Only this account's own archives: the others are in a folder that this page doesn't open.
     if (share.storeAs && !share.file && share.account === account.id)
-      share.file = await storedFile(share).catch(() => null);
+      share.isGone = (await openArchive(share)) === 'gone';
   }
   return all.map((share) => ({ ...share, to: share.to ?? 'ask' })).sort(inShareOrder);
 }
 async function loadShares() {
   const all = await allWaiting();
-  const isGone = (share) => share.storeAs && !share.file && share.account === account.id;
-  for (const share of all) if (!isFresh(share) || isGone(share)) await discardShare(share);
+  for (const share of all) if (!isFresh(share) || share.isGone) await discardShare(share);
   const taken = (share) => (sharing && share.batch === sharing) || outbox.some((item) => item.share === share.id);
   if (ended) return;
   const state = () => [target?.id, lostTarget, ...shares.map((share) => share.id)].join();
   const before = state();
   const known = new Set(shares.map((share) => share.id));
-  shares = sharesToConfirm(all, account.id, { except: (share) => taken(share) || isGone(share) });
+  shares = sharesToConfirm(all, account.id, { except: (share) => taken(share) || share.isGone });
   const isMeant = ({ to }) => (to.id ?? to) === (target?.id ?? 'all');
   // The choice on this page was made before these arrived, so it doesn't count for them.
   if (isChosen && target && shares.some((share) => !known.has(share.id) && !isMeant(share))) target = null;
@@ -634,6 +702,7 @@ async function loadShares() {
   // This runs every minute. Drawing everything again would take away the focus and any selected text.
   if (state() === before) renderShares();
   else render();
+  if (hasUnread()) tryLater();
 }
 
 async function dropShare(id) {
@@ -649,6 +718,13 @@ async function discardShare(share) {
 }
 
 async function sendShares(list, to) {
+  const unread = [];
+  for (const share of list) if (isUnread(share) && (await openArchive(share)) !== 'open') unread.push(share);
+  if (ended) return;
+  if (unread.length) {
+    toast(`${listNames(unread.map(({ name }) => name))} can’t be read right now, so it still waits here.`);
+    list = list.filter((share) => !unread.includes(share));
+  }
   // First of all they become this account's. Whatever goes wrong after this, no other account will see them.
   try {
     list = await claimShares(list, account.id);
@@ -695,7 +771,9 @@ function renderShares() {
   if (!shares.length) return;
   const names = shares.slice(0, 3).map((share) => labelOf(share, hideWords));
   if (shares.length > 3) names.push(`${shares.length - 3} more`);
-  $('shares-text').textContent = `Not sent yet: ${listNames(names)}`;
+  const unread = shares.filter(isUnread).map(({ name }) => name);
+  $('shares-text').textContent =
+    `Not sent yet: ${listNames(names)}${unread.length ? `. ${listNames(unread)} can’t be read right now. Ferry keeps trying.` : ''}`;
   $('send-shares').textContent = target ? `Send to ${target.name}` : 'Choose where to send';
   $('send-shares').disabled = sendingShares || !target;
 }
@@ -737,7 +815,14 @@ const shareOutbox = () => {
 
 async function onWant({ detail: request }) {
   const item = findOffer(outbox, request.item, request.from);
-  if (!item) return hub.signal(request.from, { t: 'no', sid: request.sid, reason: 'gone' });
+  const refuse = (reason) => hub.signal(request.from, { t: 'no', sid: request.sid, reason });
+  if (!item) return refuse('gone');
+  if (isUnread(item)) {
+    await reopen();
+    if (ended) return;
+    if (!findOffer(outbox, request.item, request.from)) return refuse('gone');
+    if (isUnread(item)) return refuse('unread');
+  }
   const key = `${item.id}:${request.from}`;
   const turn = Symbol();
   giving.set(key, { have: 0, turn });
@@ -749,6 +834,15 @@ async function onWant({ detail: request }) {
       hub,
       request,
       file: item.file,
+      // Nothing changes an archive, so an error can only be for a moment.
+      reopen:
+        item.storeAs &&
+        (async (tries) => {
+          await wait(200 * tries);
+          if (tries < 4 && (await openArchive(item)) === 'open') return item.file;
+          item.file = null;
+          tryLater();
+        }),
       signal: controller.signal,
       onProgress: (have) => {
         if (giving.get(key)?.turn === turn) {
@@ -845,7 +939,12 @@ async function prepare(job) {
           showPreparing(job);
         },
       });
-      const file = await storedFile({ storeAs });
+      const made = { storeAs };
+      for (let i = 0; (await openArchive(made)) !== 'open'; i++) {
+        if (i === 5) throw new FolderError('disk');
+        await wait(200 * (i + 1));
+      }
+      const { file } = made;
       signal.throwIfAborted(); // from here to the offer nothing waits, so Cancel can't come in between
       isKept = true;
       preparing = preparing.filter((other) => other !== job);
@@ -996,7 +1095,7 @@ async function fetchEntry(entry, signal) {
     } // onItems resumes it
     entry.state = 'moving';
     render();
-    const { file, text, isOpen, ...saved } = entry;
+    const { file, text, isOpen, isUnread: _, ...saved } = entry;
     await db.put('inbox', saved);
     const before = entry.have;
     try {
@@ -1020,6 +1119,11 @@ async function fetchEntry(entry, signal) {
       return save(entry);
     } catch (error) {
       if (error.code === 'cancelled') return;
+      if (error.code === 'unread') {
+        entry.state = 'paused'; // it lists the file again when it can read it, and onItems continues
+        entry.problem = `${nameOf(entry.peer) || 'The other device'} can’t read this file right now. What has arrived is kept, and it continues by itself.`;
+        return;
+      }
       if (error.code !== 'lost' && error.code !== 'blocked') {
         entry.state = 'failed';
         entry.problem = PROBLEMS[error.code] || PROBLEMS.lost;
@@ -1047,15 +1151,25 @@ async function discardPart(entry) {
 
 const storedFile = async (entry) => (await (await openFolder(folder)).getFileHandle(entry.storeAs)).getFile();
 
+/** For good. After any other error the file may still be there, and is often the only copy. */
+const isLost = (error) => error.name === 'NotFoundError' || error instanceof RangeError;
+
 /** Take a text that has arrived into the page, to show it. */
 async function readText(entry) {
   try {
     const stored = await storedFile(entry);
-    if (stored.size > MAX_TEXT) throw new Error('Too long for a text');
+    if (stored.size > MAX_TEXT) throw new RangeError('Too long for a text');
     const text = await stored.text();
-    if (!ended) entry.text = text;
-  } catch {
     if (ended) return;
+    entry.text = text;
+    entry.isUnread = false;
+  } catch (error) {
+    if (ended || !inbox.has(entry.id)) return;
+    if (!isLost(error)) {
+      console.info('Not readable now:', error);
+      entry.isUnread = true;
+      return tryLater();
+    }
     toast('A text is no longer stored here. Send it again.');
     await forget(entry);
   }
@@ -1083,7 +1197,17 @@ async function save(entry) {
     const stored = await storedFile(entry);
     if (ended) return;
     handOver(new File([stored], entry.item.name, { type: entry.item.type || 'application/octet-stream' }));
-  } catch {
+    if (entry.isUnread) {
+      entry.isUnread = false;
+      render();
+    }
+  } catch (error) {
+    if (ended) return;
+    if (!isLost(error)) {
+      console.info('Not readable now:', error);
+      entry.isUnread = true;
+      return render();
+    }
     toast(`${entry.item.name} is no longer stored here. Ask for it again.`);
     forget(entry);
     render();
@@ -1208,12 +1332,16 @@ function render() {
       if (waiting.length) parts.push(`waiting for ${listNames(waiting.map((id) => nameOf(id) || 'a removed device'))}`);
       return h(
         'li',
-        { class: isTogether(item, outbox[i - 1]) ? 'together' : '' },
+        { class: `${isUnread(item) ? 'two' : ''}${isTogether(item, outbox[i - 1]) ? ' together' : ''}` },
         h('p', { class: 'name' }, labelOf(item, hideWords)),
-        h('p', { class: 'detail' }, moving.length ? text : parts.join(', ')),
+        isUnread(item)
+          ? h('p', { class: 'detail problem' }, `${parts[0]}. It can’t be read right now. Ferry keeps trying.`)
+          : h('p', { class: 'detail' }, moving.length ? text : parts.join(', ')),
         h(
           'div',
           { class: 'buttons' },
+          isUnread(item) &&
+            h('button', { class: 'button', onclick: tryNow, 'aria-label': `Try again ${item.name}` }, 'Try again'),
           h(
             'button',
             { class: 'plain', onclick: () => removeSent(item), 'aria-label': `Remove ${labelOf(item, hideWords)}` },
@@ -1283,7 +1411,9 @@ function render() {
         buttons = [plain('Cancel', () => cancel(entry))];
       }
       if (state === 'paused') {
-        text.textContent = `Paused at ${formatSize(entry.have)} of ${formatSize(item.size)}. Continues when ${from} is open.`;
+        text.textContent =
+          entry.problem ??
+          `Paused at ${formatSize(entry.have)} of ${formatSize(item.size)}. Continues when ${from} is open.`;
         buttons = [plain('Cancel', () => cancel(entry))];
       }
       if (state === 'failed') {
@@ -1292,8 +1422,15 @@ function render() {
         buttons = [main('Try again', () => download(entry)), plain('Cancel', () => cancel(entry))];
       }
       if (state === 'saved') {
-        text.textContent = `${facts}, in your downloads`;
-        buttons = [plain('Save again', () => save(entry)), plain('Clear', () => forget(entry).then(render))];
+        const clear = plain('Clear', () => forget(entry).then(render));
+        if (entry.isUnread) {
+          text.textContent = `${facts}. It has arrived, but can’t be read right now.`;
+          text.classList.add('problem');
+          buttons = [main('Try again', () => (isText(item) ? tryNow() : save(entry))), clear];
+        } else {
+          text.textContent = `${facts}, in your downloads`;
+          buttons = [plain('Save again', () => save(entry)), clear];
+        }
       }
       return h(
         'li',
@@ -1388,7 +1525,9 @@ async function keepAwake(on) {
   }
 }
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && hub) sweep().then(render);
+  if (document.hidden || !hub) return;
+  reopenTries = 0;
+  sweep().then(render);
 });
 addEventListener('beforeunload', (event) => {
   if (

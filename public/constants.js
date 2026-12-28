@@ -38,6 +38,10 @@ export const PACKED_TYPES = new Set(
   ).split(' '),
 );
 
+/** Something in private storage could not be opened: try again after so many seconds, and go on
+    with the last one. */
+export const REOPEN_AFTER = [1, 3, 10, 30];
+
 /* Devices */
 export const MAX_DEVICES = 20;
 export const MAX_DEVICE_NAME = 40;

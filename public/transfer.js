@@ -186,8 +186,9 @@ export async function receive({ hub, peer, item, folder, storeAs, signal, onProg
   }
 }
 
-/** Answer another device's request for one of our files. */
-export async function give({ hub, request, file, signal, onProgress }) {
+/** Answer another device's request for one of our files. If reading it fails, `reopen` may give it once more, or
+    nothing. Without that the file was changed, and what the other device has of it is useless. */
+export async function give({ hub, request, file, reopen, signal, onProgress }) {
   const { from: peer, sid } = request;
   const link = new Link(hub, peer, sid);
   signal.addEventListener('abort', () => link.fail('cancelled'), { once: true });
@@ -225,12 +226,17 @@ export async function give({ hub, request, file, signal, onProgress }) {
     let sent = confirmed;
     while (sent < file.size) {
       let block;
-      try {
-        block = await file.slice(sent, sent + READ).arrayBuffer();
-      } catch {
-        channel.send(JSON.stringify({ error: 'changed' }));
-        await new Promise((r) => setTimeout(r, 300));
-        throw new TransferError('changed');
+      for (let tries = 1; !block; tries++) {
+        try {
+          block = await file.slice(sent, sent + READ).arrayBuffer();
+        } catch {
+          file = await reopen?.(tries);
+          if (file) continue;
+          const error = reopen ? 'unread' : 'changed';
+          channel.send(JSON.stringify({ error }));
+          await new Promise((r) => setTimeout(r, 300));
+          throw new TransferError(error);
+        }
       }
       for (let i = 0; i < block.byteLength; i += CHUNK) {
         await until(() => sent - confirmed < WINDOW);
