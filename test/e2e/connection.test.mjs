@@ -112,6 +112,17 @@ test('while a file moves, both devices show the way and the speed, without drawi
   const big = join(browsers.dir, 'Holiday plans.bin');
   writeFileSync(big, '');
   truncateSync(big, 300e6);
+  // On a fast machine the file could arrive before the test in the middle of it. So read it at 25 MB/s until then.
+  await laptop.page.evaluate(() => {
+    const { arrayBuffer } = Blob.prototype;
+    Blob.prototype.arrayBuffer = async function () {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      return arrayBuffer.call(this);
+    };
+    globalThis.fullSpeed = () => {
+      Blob.prototype.arrayBuffer = arrayBuffer;
+    };
+  });
   await laptop.page.setInputFiles('#picker', big);
   await phone.page.getByRole('button', { name: 'Download Holiday plans.bin' }).click();
   const line = /^Direct.*, \d.* [MGk]?B\/s/;
@@ -141,6 +152,7 @@ test('while a file moves, both devices show the way and the speed, without drawi
   await button(laptop.page, 'Android phone').click();
   await laptop.page.locator('#toast', { hasText: 'The connection with Android phone works' }).waitFor();
   assert.equal(await laptop.page.locator('#sent .way').count(), 1, 'the file still moves');
+  await laptop.page.evaluate(() => globalThis.fullSpeed());
   await laptop.page.locator('#sent .detail', { hasText: 'delivered to' }).waitFor({ timeout: 60_000 });
   for (const { page } of [laptop, phone]) {
     assert.equal(await page.locator('.way').count(), 0);
