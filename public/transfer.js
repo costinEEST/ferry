@@ -271,6 +271,7 @@ export async function receive({ hub, peer, item, folder, storeAs, signal, onProg
     nothing. Without that the file was changed, and what the other device has of it is useless. */
 export async function give({ hub, request, file, reopen, signal, onProgress, onLook }) {
   const { from: peer, sid } = request;
+  const { size } = file; // `file` can become nothing while confirmations still arrive
   const link = new Link(hub, peer, sid, onLook);
   signal.addEventListener('abort', () => link.fail('cancelled'), { once: true });
   try {
@@ -286,7 +287,7 @@ export async function give({ hub, request, file, reopen, signal, onProgress, onL
     channel.onmessage = ({ data }) => {
       link.expect(STALL_TIMEOUT, 'lost');
       const { have } = JSON.parse(data);
-      if (Number.isSafeInteger(have) && have >= 0 && have <= file.size) {
+      if (Number.isSafeInteger(have) && have >= 0 && have <= size) {
         confirmed = have;
         onProgress(have);
         wake();
@@ -304,7 +305,7 @@ export async function give({ hub, request, file, reopen, signal, onProgress, onL
 
     await until(() => confirmed >= 0);
     let sent = confirmed;
-    while (sent < file.size) {
+    while (sent < size) {
       let block;
       for (let tries = 1; !block; tries++) {
         try {
@@ -326,8 +327,8 @@ export async function give({ hub, request, file, reopen, signal, onProgress, onL
         sent += part.length;
       }
     }
-    if (file.size === 0) channel.send(JSON.stringify({ end: true }));
-    await until(() => confirmed === file.size);
+    if (size === 0) channel.send(JSON.stringify({ end: true }));
+    await until(() => confirmed === size);
     link.stopLooking();
     setTimeout(() => link.close(), LINGER);
   } catch (error) {

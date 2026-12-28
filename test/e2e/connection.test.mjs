@@ -35,7 +35,7 @@ before(async () => {
   await laptop.page.locator('#status', { hasText: 'connected' }).waitFor();
 });
 after(async () => {
-  await browsers?.stop(passed < 15);
+  await browsers?.stop(passed < 16);
   await server?.stop();
 });
 
@@ -624,6 +624,57 @@ test('a request that ended before it left never leaves, wherever it was waiting,
     answerTest: expected('answer'),
     give: expected('answer'),
   });
+  await page.close();
+  passed++;
+});
+
+test('a confirmation that arrives while the sender gives up on a file it cannot read is no error', async () => {
+  const page = await laptop.context.newPage();
+  const errors = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  await page.goto(`${server.base}/constants.js`);
+  const result = await page.evaluate(async () => {
+    const { give } = await import('/transfer.js');
+    const receiver = new RTCPeerConnection();
+    const channel = receiver.createDataChannel('file');
+    await receiver.setLocalDescription();
+    const request = { from: 'peer', sid: 'sid', sdp: receiver.localDescription.toJSON() };
+    const hub = Object.assign(new EventTarget(), {
+      online: true,
+      async signal(_to, { t, sdp, candidate }) {
+        if (t === 'answer') await receiver.setRemoteDescription(sdp);
+        if (t === 'ice') await receiver.addIceCandidate(candidate);
+      },
+    });
+    receiver.onicecandidate = ({ candidate }) => {
+      const detail = { from: 'peer', sid: 'sid', candidate: candidate?.toJSON() };
+      if (candidate) hub.dispatchEvent(new CustomEvent('peer:ice', { detail }));
+    };
+    channel.onopen = () => channel.send(JSON.stringify({ have: 0 }));
+    const heard = [];
+    channel.onmessage = ({ data }) => {
+      heard.push(data);
+      channel.send(JSON.stringify({ have: 5 }));
+    };
+    const progress = [];
+    const file = {
+      size: 10,
+      slice: () => ({ arrayBuffer: () => Promise.reject(new DOMException('', 'NotReadableError')) }),
+    };
+    const { signal } = new AbortController();
+    const end = await give({
+      hub,
+      request,
+      file,
+      reopen: async () => undefined,
+      signal,
+      onProgress: (have) => progress.push(have),
+    }).catch(({ code }) => code);
+    receiver.close();
+    return { end, heard, progress };
+  });
+  assert.deepEqual(result, { end: 'unread', heard: ['{"error":"unread"}'], progress: [0, 5] });
+  assert.deepEqual(errors, []);
   await page.close();
   passed++;
 });
