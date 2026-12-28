@@ -35,7 +35,7 @@ before(async () => {
   await laptop.page.locator('#status', { hasText: 'connected' }).waitFor();
 });
 after(async () => {
-  await browsers?.stop(passed < 12);
+  await browsers?.stop(passed < 15);
   await server?.stop();
 });
 
@@ -64,6 +64,70 @@ const block = (page) =>
     RTCPeerConnection.prototype.setRemoteDescription = function (d) {
       return set.call(this, { type: d.type, sdp: d.sdp.replace(/a=candidate.*\r\n/g, '') });
     };
+  });
+const small = (name) => {
+  const path = join(browsers.dir, name);
+  writeFileSync(path, 'x');
+  return path;
+};
+const removeAll = async (page) => {
+  const remove = page.locator('#sent').getByRole('button', { name: /^Remove/ });
+  for (let n = await remove.count(); n > 0; n--) await remove.first().click();
+};
+/** `connections` in the page counts the ones it makes from now on. */
+const countConnections = (page) =>
+  page.evaluate(() => {
+    globalThis.connections = 0;
+    globalThis.RTCPeerConnection = class extends RTCPeerConnection {
+      constructor(...args) {
+        super(...args);
+        globalThis.connections++;
+      }
+    };
+  });
+/** Delays the encryption of one kind of message, and notes what is encrypted and what really goes out on the socket. */
+const gate = (page) =>
+  page.evaluate(() => {
+    const { encrypt } = SubtleCrypto.prototype;
+    const { send } = WebSocket.prototype;
+    const kinds = new Map(); // a sealed message starts with its random IV
+    const gate = { sealed: [], sent: [], release() {} };
+    let held = null;
+    let isHeld;
+    let open;
+    /** From the next message of this kind on. Resolves when there is one. */
+    gate.hold = (kind) => {
+      held = kind;
+      gate.sealed = [];
+      gate.sent = [];
+      open = new Promise((resolve) => {
+        gate.release = () => {
+          held = null;
+          resolve();
+        };
+      });
+      return new Promise((resolve) => {
+        isHeld = resolve;
+      });
+    };
+    SubtleCrypto.prototype.encrypt = async function (algorithm, key, bytes) {
+      const result = await encrypt.call(this, algorithm, key, bytes);
+      const { t } = JSON.parse(new TextDecoder().decode(bytes));
+      const start = btoa(String.fromCharCode(...algorithm.iv));
+      kinds.set(start.replaceAll('+', '-').replaceAll('/', '_'), t);
+      gate.sealed.push(t);
+      if (t === held) {
+        isHeld();
+        await open;
+      }
+      return result;
+    };
+    WebSocket.prototype.send = function (data) {
+      const message = data === 'ping' ? {} : JSON.parse(data);
+      if (message.type === 'signal') gate.sent.push(kinds.get(message.sealed.slice(0, 16)));
+      return send.call(this, data);
+    };
+    globalThis.gate = gate;
   });
 const reload = async (page) => {
   await page.reload();
@@ -455,7 +519,8 @@ test('signalling that hangs keeps nobody waiting longer than the time limit, and
         return pending;
       });
       const [end] = (await use(way, hub, controller.signal)).split(',');
-      // The late result must not start anything.
+      // This hub notes a message when it is asked to send it. So this only shows that nothing more is asked for
+      // afterwards. What really leaves is checked in the next test.
       const before = hub.sent.length;
       release();
       await soon(100);
@@ -467,6 +532,188 @@ test('signalling that hangs keeps nobody waiting longer than the time limit, and
   const ends = ['blocked', 'cancelled'];
   assert.deepEqual(result, { testConnection: ends, answerTest: ends, give: ends, receive: ends });
   await page.close();
+  passed++;
+});
+
+test('a request that ended before it left never leaves, wherever it was waiting, and the others keep their order', async () => {
+  const page = await probe();
+  // Ferry's own server connection and encryption this time. Only the server's side of the socket is played.
+  await page.evaluate(async () => {
+    globalThis.WebSocket = class {
+      readyState = 1;
+      constructor() {
+        globalThis.soon(0).then(() => this.say({ type: 'state', keyId: 'any' }));
+      }
+      say(message) {
+        this.onmessage?.({ data: JSON.stringify(message) });
+      }
+      send(data) {
+        const devices = ['me', 'peer'].map((id) => ({ id, online: true }));
+        if (data.includes('"hello"')) this.say({ type: 'devices', devices });
+      }
+      close() {}
+    };
+    const { HubLink } = await import('/hub.js');
+    const { keysFrom, newCode } = await import('/crypto.js');
+    const keys = await keysFrom(newCode());
+    globalThis.realHub = async () => {
+      const hub = new HubLink(1, 'me', () => ({}));
+      const ready = new Promise((resolve) => hub.addEventListener('ready', resolve));
+      hub.start(() => keys);
+      await ready;
+      return hub;
+    };
+  });
+  await gate(page);
+  const result = await page.evaluate(async () => {
+    const { gate, realHub, use } = globalThis;
+    const types = { testConnection: 'test', receive: 'want', answerTest: 'answer', give: 'answer' };
+    const run = async (way, place, isCancelled) => {
+      const hub = await realHub();
+      const type = types[way];
+      const asked = new Promise((resolve) => {
+        const { signal } = hub;
+        hub.signal = (to, data, ...rest) => {
+          if (data.t === type) resolve();
+          return signal.call(hub, to, data, ...rest);
+        };
+      });
+      const held = gate.hold(place === 'behind' ? 'items' : type);
+      if (place === 'behind') hub.signal('peer', { t: 'items' });
+      const controller = new AbortController();
+      const end = use(way, hub, controller.signal);
+      await Promise.all([held, asked]);
+      const last = hub.signal('peer', { t: 'got' });
+      if (isCancelled) controller.abort();
+      else await end;
+      gate.release(); // for a cancel in the same moment, before anything else can run
+      const [how] = (await end).split(',');
+      await last;
+      hub.end();
+      return `${how}: sealed ${gate.sealed}, sent ${gate.sent}`;
+    };
+    const early = async (way) => {
+      const hub = await realHub();
+      gate.hold(null);
+      const [how] = (await use(way, hub, AbortSignal.abort())).split(',');
+      await hub.signal('peer', { t: 'got' });
+      hub.end();
+      return `${how}: sealed ${gate.sealed}, sent ${gate.sent}`;
+    };
+    const all = {};
+    for (const way of Object.keys(types))
+      all[way] = [
+        await run(way, 'sealing', false),
+        await run(way, 'sealing', true),
+        await run(way, 'behind', false),
+        await run(way, 'behind', true),
+        await early(way),
+      ];
+    return all;
+  });
+  const expected = (type) => [
+    `blocked: sealed ${type},got, sent got`,
+    `cancelled: sealed ${type},got, sent got`,
+    'blocked: sealed items,got, sent items,got',
+    'cancelled: sealed items,got, sent items,got',
+    'cancelled: sealed got, sent got',
+  ];
+  assert.deepEqual(result, {
+    testConnection: expected('test'),
+    receive: expected('want'),
+    answerTest: expected('answer'),
+    give: expected('answer'),
+  });
+  await page.close();
+  passed++;
+});
+
+test('a connection test that timed out before its request left does not reach the other device', async () => {
+  const [L, P] = [laptop.page, phone.page];
+  for (const page of [L, P]) {
+    await details(page);
+    await later(page);
+  }
+  await gate(L);
+  await countConnections(P);
+  await L.evaluate(async () => {
+    const { CONNECT_TIMEOUT } = await import('/constants.js');
+    const { setTimeout } = globalThis;
+    globalThis.setTimeout = (run, ms, ...rest) => setTimeout(run, ms === CONNECT_TIMEOUT ? 1000 : ms, ...rest);
+    globalThis.fullTime = () => {
+      globalThis.setTimeout = setTimeout;
+    };
+    globalThis.gate.isHeld = globalThis.gate.hold('test');
+  });
+  await button(L, 'Android phone').click();
+  await L.evaluate(() => globalThis.gate.isHeld);
+  await L.locator('#connections dd', { hasText: /^The test at .+ failed$/ }).waitFor();
+  // The list with this file waits behind the request. Once it is there, the request would have been there too.
+  await L.setInputFiles('#picker', small('After the test.txt'));
+  await L.evaluate(() => {
+    globalThis.fullTime();
+    globalThis.gate.release();
+  });
+  await P.locator('#arrivals li', { hasText: 'After the test.txt' }).waitFor();
+  assert.equal(await P.evaluate(() => globalThis.connections), 0);
+  const sent = await L.evaluate(() => globalThis.gate.sent);
+  assert.ok(sent.length && sent.every((type) => type === 'items'), String(sent));
+
+  await later(L);
+  await button(L, 'Android phone').click();
+  await L.locator('#connections dd', { hasText: /^The test at .+ worked$/ }).waitFor();
+  assert.equal(await P.evaluate(() => globalThis.connections), 1);
+  await removeAll(L);
+  passed++;
+});
+
+test('a download that was cancelled before its request left does not show on the other device', async () => {
+  const [L, P] = [laptop.page, phone.page];
+  const big = join(browsers.dir, 'Never asked for.bin');
+  writeFileSync(big, '');
+  truncateSync(big, 300e6);
+  await gate(P);
+  await countConnections(L);
+  await L.setInputFiles('#picker', big);
+  const start = P.getByRole('button', { name: 'Download Never asked for.bin' });
+  const cancel = P.locator('#arrivals li', { hasText: 'Never asked for.bin' }).getByRole('button', { name: /^Cancel/ });
+  await start.waitFor();
+  const lastResult = () => fact(L, 'Android phone', 'Last result');
+  const before = await lastResult();
+  await L.evaluate(() => {
+    // Whatever shows for a moment counts too.
+    globalThis.shown = [];
+    new MutationObserver(() => {
+      const text = document.querySelector('#sent').textContent + document.querySelector('#connections').textContent;
+      if (/Moving now|Sending|0 B/.test(text)) globalThis.shown.push(text);
+    }).observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true });
+  });
+  await P.evaluate(() => {
+    globalThis.gate.isHeld = globalThis.gate.hold('want');
+  });
+  await start.click();
+  await P.evaluate(() => globalThis.gate.isHeld);
+  await cancel.click();
+  await start.waitFor();
+  await P.setInputFiles('#picker', small('After the cancel.txt'));
+  await P.evaluate(() => globalThis.gate.release());
+  await L.locator('#arrivals li', { hasText: 'After the cancel.txt' }).waitFor();
+  assert.equal(await L.evaluate(() => globalThis.connections), 0);
+  assert.deepEqual(await L.evaluate(() => globalThis.shown), []);
+  assert.equal(await L.locator('.way').count(), 0);
+  assert.equal(await L.locator('#connections .problem:visible').count(), 0);
+  assert.equal(await lastResult(), before);
+  const sent = await P.evaluate(() => globalThis.gate.sent);
+  assert.ok(sent.length && sent.every((type) => type === 'items'), String(sent));
+
+  // The same file can still be fetched.
+  await start.click();
+  await L.locator('#sent .way').waitFor();
+  assert.equal(await L.evaluate(() => globalThis.connections), 1);
+  assert.ok((await L.evaluate(() => globalThis.shown.length)) > 0, 'a real transfer is noticed');
+  await cancel.click();
+  await L.locator('#sent .way').waitFor({ state: 'detached' });
+  for (const page of [L, P]) await removeAll(page);
   passed++;
 });
 

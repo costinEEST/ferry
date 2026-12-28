@@ -121,7 +121,9 @@ test('a page left open for one account stops when another signs in, and shows no
   await tab.goto(`${base}/auth/login`);
   await stopped.waitFor();
   assert.deepEqual(await leftovers(), nothing);
-  assert.ok((await socket).isClosed());
+  // The browser closes it a moment after the page says so.
+  const gone = await socket;
+  if (!gone.isClosed()) await gone.waitForEvent('close', { timeout: 5000 });
   await watcher.next(online(false));
   assert.ok(!(await old.content()).includes(code.slice(0, 4)));
 

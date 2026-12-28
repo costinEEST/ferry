@@ -150,10 +150,13 @@ export class HubLink extends EventTarget {
     return this.devices.find((d) => d.id === id);
   }
 
-  /** One at a time: encryption is asynchronous, and the other device must get messages in the order we sent them. */
-  signal(to, data) {
+  /** One at a time: encryption is asynchronous, and the other device must get messages in the order we sent them.
+      `stop` is an AbortSignal. Once it is aborted, a message that has not left yet never does. */
+  signal(to, data, stop) {
     const sent = this.#out.then(async () => {
-      if (!this.#ended) this.send({ type: 'signal', to, sealed: await seal(this.#keys.seal, this.id, to, data) });
+      if (this.#ended || stop?.aborted) return;
+      const sealed = await seal(this.#keys.seal, this.id, to, data);
+      if (!stop?.aborted) this.send({ type: 'signal', to, sealed });
     });
     this.#out = sent.catch(() => {});
     return sent;

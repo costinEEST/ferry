@@ -57,7 +57,7 @@ class Link {
     this.pc.onicecandidate = ({ candidate }) => {
       if (!candidate) return;
       this.#sightings.add('here', candidate.candidate);
-      hub.signal(peer, { t: 'ice', sid, candidate: candidate.toJSON() });
+      this.send({ t: 'ice', candidate: candidate.toJSON() });
     };
     this.pc.onconnectionstatechange = () => {
       if (this.pc.connectionState === 'failed') this.fail(this.opened ? 'lost' : 'blocked');
@@ -80,6 +80,10 @@ class Link {
     if (this.#wasOffline) return 'server';
     return this.isAsked ? 'blocked' : 'silent';
   }
+  /** Tell the other device something about this connection, unless it closes before the message has left. */
+  send(message) {
+    return this.hub.signal(this.peer, { ...message, sid: this.sid }, this.#done.signal);
+  }
   /** The answer to our question. From here on the server is not needed any more. */
   async remote(sdp) {
     this.isAnswered = true;
@@ -91,7 +95,7 @@ class Link {
     const steps = async () => {
       await this.#take(sdp);
       await this.pc.setLocalDescription();
-      await this.hub.signal(this.peer, { t: 'answer', sid: this.sid, sdp: this.pc.localDescription.toJSON() });
+      await this.send({ t: 'answer', sdp: this.pc.localDescription.toJSON() });
     };
     return Promise.race([steps(), this.failed]);
   }
@@ -155,13 +159,17 @@ export async function receive({ hub, peer, item, folder, storeAs, signal, onProg
       data.error ? reject(new TransferError(data.error === 'QuotaExceededError' ? 'full' : 'disk')) : onDisk(data);
     disk.onerror = () => reject(new TransferError('disk'));
   });
-  const cancelled = new Promise((_, reject) =>
-    signal.addEventListener('abort', () => reject(new TransferError('cancelled'))),
-  );
+  const done = new AbortController();
+  const cancelled = new Promise((_, reject) => {
+    const cancel = () => {
+      link?.fail('cancelled'); // at once, or a request that is still waiting to leave could go out
+      reject(new TransferError('cancelled'));
+    };
+    signal.addEventListener('abort', cancel, { signal: done.signal });
+  });
   const guard = (promise) => Promise.race([promise, diskFailed, cancelled, ...(link ? [link.failed] : [])]);
   for (const p of [diskFailed, cancelled]) p.catch(() => {});
 
-  const reply = new AbortController();
   try {
     if (signal.aborted) throw new TransferError('cancelled');
     const have = await guard(
@@ -180,18 +188,18 @@ export async function receive({ hub, peer, item, folder, storeAs, signal, onProg
         ({ detail: m }) => {
           if (m.from === peer && m.sid === sid) link.remote(m.sdp).catch(() => link.fail('blocked'));
         },
-        { signal: reply.signal },
+        { signal: done.signal },
       );
       hub.addEventListener(
         'peer:no',
         ({ detail: m }) => {
           if (m.from === peer && m.sid === sid) link.fail(m.reason);
         },
-        { signal: reply.signal },
+        { signal: done.signal },
       );
       const ask = async () => {
         await link.pc.setLocalDescription();
-        await hub.signal(peer, { t: 'want', sid, item: item.id, sdp: link.pc.localDescription.toJSON() });
+        await link.send({ t: 'want', item: item.id, sdp: link.pc.localDescription.toJSON() });
       };
       await guard(ask());
       const channel = await guard(opened);
@@ -240,6 +248,7 @@ export async function receive({ hub, peer, item, folder, storeAs, signal, onProg
       setTimeout(() => l.close(), LINGER);
     }
   } catch (error) {
+    link?.close(); // before waiting for the disk
     // Keep what we have, so the next attempt continues from there.
     await Promise.race([
       new Promise((resolve) => {
@@ -253,8 +262,7 @@ export async function receive({ hub, peer, item, folder, storeAs, signal, onProg
     ]);
     throw error instanceof TransferError ? error : new TransferError('lost');
   } finally {
-    reply.abort();
-    link?.close();
+    done.abort();
     disk.terminate();
   }
 }
@@ -266,6 +274,7 @@ export async function give({ hub, request, file, reopen, signal, onProgress, onL
   const link = new Link(hub, peer, sid, onLook);
   signal.addEventListener('abort', () => link.fail('cancelled'), { once: true });
   try {
+    if (signal.aborted) throw new TransferError('cancelled');
     const opened = new Promise((resolve) => {
       link.pc.ondatachannel = ({ channel }) => resolve(link.use(channel));
     });
@@ -352,7 +361,7 @@ export async function testConnection({ hub, peer, signal }) {
   const run = async () => {
     const opened = link.use(link.pc.createDataChannel('test'));
     await link.pc.setLocalDescription();
-    await hub.signal(peer, { t: 'test', sid, sdp: link.pc.localDescription.toJSON() });
+    await link.send({ t: 'test', sdp: link.pc.localDescription.toJSON() });
     const channel = await opened;
     const delays = [];
     for (let n = 0; n < TEST_PINGS; n++) {
@@ -387,6 +396,7 @@ export async function answerTest({ hub, request, signal }) {
   const stop = () => link.fail('cancelled');
   signal.addEventListener('abort', stop, { once: true });
   try {
+    if (signal.aborted) throw new TransferError('cancelled');
     const answered = new Promise((resolve) => {
       link.pc.ondatachannel = async ({ channel }) => {
         link.pc.ondatachannel = null; // one is enough
