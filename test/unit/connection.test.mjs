@@ -43,8 +43,8 @@ const firefox = (here, there, more) =>
 
 test('the pair in use is found the way each browser shows it', () => {
   const home = [{ address: '192.168.1.5' }, { address: '192.168.1.9' }];
-  assert.deepEqual(readStats(chrome(...home)), { way: 'same', transport: 'UDP', delay: 4.2 });
-  assert.deepEqual(readStats(firefox(...home)), { way: 'same', transport: 'UDP', delay: null });
+  assert.deepEqual(readStats(chrome(...home)), { way: 'likely', transport: 'UDP', delay: 4.2 });
+  assert.deepEqual(readStats(firefox(...home)), { way: 'likely', transport: 'UDP', delay: null });
   // Neither: the pair that was agreed on and carries the data.
   const several = report(
     pair({ id: 'A', state: 'succeeded', nominated: true, bytesSent: 10, localCandidateId: 'other' }),
@@ -53,16 +53,16 @@ test('the pair in use is found the way each browser shows it', () => {
     local(home[0]),
     remote(home[1]),
   );
-  assert.equal(readStats(several).way, 'same');
+  assert.equal(readStats(several).way, 'likely');
 });
 
-test('the same network is only claimed when the addresses show it', () => {
+test('the same network is only called likely, and only when the addresses match', () => {
   const way = (here, there) => readStats(chrome(here, there)).way;
   const at = (address) => ({ address });
-  assert.equal(way(at('10.0.0.1'), at('10.0.0.7')), 'same');
-  assert.equal(way(at('172.20.10.2'), at('172.20.10.1')), 'same');
-  assert.equal(way(at('2001:db8:1:2::5'), at('2001:db8:1:2:aaaa::9')), 'same');
-  assert.equal(way(at('fe80::1'), at('fe80::2')), 'same');
+  assert.equal(way(at('10.0.0.1'), at('10.0.0.7')), 'likely');
+  assert.equal(way(at('172.20.10.2'), at('172.20.10.1')), 'likely');
+  assert.equal(way(at('2001:db8:1:2::5'), at('2001:db8:1:2:aaaa::9')), 'likely');
+  assert.equal(way(at('fe80::1'), at('fe80::2')), 'likely');
   assert.equal(way(at('192.168.1.5'), at('192.168.2.5')), 'direct');
   assert.equal(way(at('172.32.1.1'), at('172.32.1.2')), 'direct', 'not a private range');
   assert.equal(way(at('8.8.8.8'), at('8.8.8.9')), 'direct');
@@ -137,8 +137,8 @@ test('the line under a transfer says only what is known', () => {
   assert.equal(transferText({ way: 'direct' }), 'Direct');
   assert.equal(transferText({ speed: 38e6 }), '38 MB/s');
   assert.equal(
-    transferText({ way: 'same', speed: 38e6, left: 130 }),
-    'Direct, same network, 38 MB/s, about 2 min left',
+    transferText({ way: 'likely', speed: 38e6, left: 130 }),
+    'Direct, likely same network, 38 MB/s, about 2 min left',
   );
   assert.equal(leftText(5), 'less than a minute left');
   assert.equal(leftText(3600), 'about 1 hour left');
@@ -238,6 +238,21 @@ Device 2 (phone or tablet)
 Ferry open there: no
 No connection since this page was opened`,
   );
+});
+
+test('a cancelled or running transfer is neither a success nor a failure in the copied text', () => {
+  const text = (more, isMoving) =>
+    reportText({
+      version: '1',
+      browser: '',
+      isOnline: true,
+      devices: [{ isOpen: true, protocol: 3, isMoving, ...more }],
+    });
+  assert.match(text({ known: { isCancelled: true, at: 1, ago: 1 } }), /Last result: cancelled, transfer/);
+  assert.doesNotMatch(text({ known: { isCancelled: true, at: 1, ago: 1 } }), /moving now|Problem/);
+  const now = text({ known: { way: 'likely' } }, true);
+  assert.match(now, /A file is moving now\nLast connection: Direct, likely same network/);
+  assert.doesNotMatch(now, /Last result/);
 });
 
 test('the version on the page is the one of the package', () => {

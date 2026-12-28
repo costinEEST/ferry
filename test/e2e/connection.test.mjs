@@ -35,7 +35,7 @@ before(async () => {
   await laptop.page.locator('#status', { hasText: 'connected' }).waitFor();
 });
 after(async () => {
-  await browsers?.stop(passed < 7);
+  await browsers?.stop(passed < 12);
   await server?.stop();
 });
 
@@ -183,6 +183,304 @@ test('the copied details have no name, address, account or file in them', async 
   ])
     assert.ok(!text.split('\n').slice(1).join('\n').includes(secret), secret);
   assert.doesNotMatch(text, /\d+\.\d+\.\d+\.\d+|[\da-f]{1,4}:[\da-f]{1,4}:/i);
+  passed++;
+});
+
+test('the result of a transfer is right however it ended, and while another one still runs', async () => {
+  const big = (name) => {
+    const path = join(browsers.dir, name);
+    writeFileSync(path, '');
+    truncateSync(path, 300e6);
+    return path;
+  };
+  const [L, P] = [laptop.page, phone.page];
+  const results = [
+    [L, 'Android phone'],
+    [P, 'Mac'],
+  ];
+  const shows = (page, text) => page.locator('#connections dd', { hasText: text }).waitFor();
+  for (const page of [L, P]) await details(page);
+  await L.setInputFiles('#picker', big('To the phone.bin'));
+  await P.setInputFiles('#picker', big('To the laptop.bin'));
+  await P.getByRole('button', { name: 'Download To the phone.bin' }).click();
+  await L.getByRole('button', { name: 'Download To the laptop.bin' }).click();
+  for (const page of [L, P]) await page.locator('#arrivals .way', { hasText: /B\/s/ }).waitFor();
+  for (const [page] of results) await shows(page, 'Moving now');
+  await P.locator('#arrivals li', { hasText: 'To the phone.bin' })
+    .getByRole('button', { name: /^Cancel/ })
+    .click();
+  await L.locator('#sent .way').waitFor({ state: 'detached' });
+  await P.waitForTimeout(1200); // one more look at the connection
+  for (const [page] of results) await shows(page, 'Moving now'); // the other file
+  await L.locator('#arrivals li', { hasText: 'To the laptop.bin' })
+    .getByRole('button', { name: /^Cancel/ })
+    .click();
+  await shows(L, /^The transfer at .+ was cancelled$/);
+  await shows(P, /^The transfer at .+ failed$/);
+  await P.locator('#connections .problem', { hasText: "If you didn't cancel it" }).waitFor();
+  assert.equal(await L.locator('#connections .problem:visible').count(), 0, 'cancelling is no problem');
+  await P.waitForTimeout(1200);
+  for (const page of [L, P]) assert.equal(await page.getByText('Moving now').count(), 0);
+  await L.getByRole('button', { name: 'Copy details' }).click();
+  await L.locator('#toast', { hasText: 'Copied' }).waitFor();
+  const text = await L.evaluate(() => navigator.clipboard.readText());
+  assert.match(text, /Last result: cancelled, transfer/);
+  assert.doesNotMatch(text, /moving now/);
+
+  // Between two tries nothing moves, although the page goes on by itself.
+  await P.getByRole('button', { name: 'Download To the phone.bin' }).click();
+  await shows(P, 'Moving now');
+  const whileWaiting = await P.evaluate(async () => {
+    const { getStats } = RTCPeerConnection.prototype;
+    RTCPeerConnection.prototype.getStats = function () {
+      RTCPeerConnection.prototype.getStats = getStats;
+      this.close(); // the connection is lost
+      return getStats.call(this);
+    };
+    const until = Date.now() + 20_000;
+    while (!/Reconnecting to/.test(document.querySelector('#arrivals').textContent) && Date.now() < until)
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    const facts = [...document.querySelectorAll('#connections dd')].map((node) => node.textContent);
+    return facts.at(-1).replace(/at .+ /, 'at … ');
+  });
+  assert.equal(whileWaiting, 'The transfer at … failed');
+  await P.locator('#arrivals li', { hasText: 'To the phone.bin' })
+    .getByRole('button', { name: /^Cancel/ })
+    .click();
+
+  const empty = join(browsers.dir, 'Nothing inside.txt');
+  writeFileSync(empty, '');
+  await L.setInputFiles('#picker', empty);
+  await P.getByRole('button', { name: 'Download Nothing inside.txt' }).click();
+  for (const page of [L, P]) await shows(page, /^The transfer at .+ worked$/);
+  for (const page of [L, P]) {
+    const remove = page.locator('#sent').getByRole('button', { name: /^Remove/ });
+    for (let n = await remove.count(); n > 0; n--) await remove.first().click();
+  }
+  passed++;
+});
+
+test('nothing is cut off or too wide on a narrow phone with long device names', async () => {
+  const { page } = phone;
+  await details(page);
+  const rename = async (page, name) => {
+    page.once('dialog', (dialog) => dialog.accept(name));
+    await page.getByRole('button', { name: 'Devices', exact: true }).click();
+    await page.getByRole('button', { name: 'Rename this device' }).click();
+    await page.keyboard.press('Escape');
+  };
+  const long = 'Extraordinarily-long-laptop-name-upstairs';
+  await rename(laptop.page, long);
+  await rename(page, 'The other telephone with a very long name');
+  await page.locator('#connections .name', { hasText: 'Extraordinarily' }).waitFor();
+  const file = join(browsers.dir, 'To the phone.bin');
+  writeFileSync(file, '');
+  truncateSync(file, 300e6);
+  await laptop.page.setInputFiles('#picker', file);
+  await page.getByRole('button', { name: 'Download To the phone.bin' }).click();
+  await page.locator('#arrivals .way', { hasText: /B\/s/ }).waitFor();
+  for (const width of [320, 360]) {
+    await page.setViewportSize({ width, height: 740 });
+    const wide = await page.evaluate(() => {
+      // The longest line there can be.
+      document.querySelector('#arrivals .way').textContent =
+        'Direct, likely same network, 38.5 MB/s, less than a minute left';
+      const parts = document.querySelectorAll('#arrivals *, #trouble *');
+      const cut = [...parts].filter(
+        (node) =>
+          node.checkVisibility() &&
+          !node.closest('.route') &&
+          node.scrollWidth > node.clientWidth + 1 &&
+          getComputedStyle(node).display !== 'inline',
+      );
+      return {
+        page: document.documentElement.scrollWidth - innerWidth,
+        cut: cut.map((node) => `${node.className || node.tagName}: ${node.textContent}`),
+      };
+    });
+    assert.deepEqual(wide, { page: 0, cut: [] }, `${width} pixels`);
+    await shot(page, `narrow-${width}`);
+  }
+  await page
+    .locator('#arrivals')
+    .getByRole('button', { name: /^Cancel/ })
+    .click();
+  await page.setViewportSize(PHONE.viewport);
+  await rename(page, 'Android phone');
+  await rename(laptop.page, 'Mac');
+  await laptop.page
+    .locator('#sent')
+    .getByRole('button', { name: /^Remove/ })
+    .click();
+  await row(laptop.page, 'Android phone').waitFor();
+  passed++;
+});
+
+/** A page with the real connection code and a server that the test plays, without Ferry's own page around it. Its time
+    runs 40 times as fast. */
+async function probe() {
+  const page = await laptop.context.newPage();
+  await page.addInitScript(() => {
+    const real = window.setTimeout;
+    window.setTimeout = (run, ms, ...rest) => real(run, ms / 40, ...rest);
+    globalThis.soon = (ms) => new Promise((resolve) => real(resolve, ms));
+    globalThis.Hub = class extends EventTarget {
+      online = true;
+      sent = [];
+      constructor(onsignal) {
+        super();
+        this.onsignal = onsignal;
+      }
+      device() {
+        return { online: true };
+      }
+      async signal(_to, data) {
+        this.sent.push(data.t);
+        await this.onsignal?.(data);
+      }
+      interrupt() {
+        this.online = false;
+        this.dispatchEvent(new CustomEvent('devices'));
+        this.online = true;
+        this.dispatchEvent(new CustomEvent('devices'));
+        this.dispatchEvent(new CustomEvent('ready'));
+      }
+      say(name, detail) {
+        this.dispatchEvent(new CustomEvent(`peer:${name}`, { detail: { from: 'peer', ...detail } }));
+      }
+    };
+    globalThis.question = async () => {
+      const pc = new RTCPeerConnection();
+      pc.createDataChannel('x');
+      await pc.setLocalDescription();
+      const sdp = pc.localDescription.toJSON();
+      pc.close();
+      return { from: 'peer', sid: 'sid', sdp };
+    };
+    globalThis.answerTo = async (offer) => {
+      const pc = new RTCPeerConnection();
+      await pc.setRemoteDescription(offer);
+      await pc.setLocalDescription();
+      const { type, sdp } = pc.localDescription;
+      pc.close();
+      return { type, sdp: sdp.replace(/a=candidate.*\r\n/g, '') };
+    };
+    /** The four ways to use a connection. Each gives how it ended. */
+    globalThis.use = async (way, hub, signal = new AbortController().signal) => {
+      const transfer = await import('/transfer.js');
+      const request = await globalThis.question();
+      const file = new Blob(['x']);
+      const onProgress = () => {};
+      const item = { id: 'i', size: 5 };
+      const ends = {
+        testConnection: () => transfer.testConnection({ hub, peer: 'peer', signal }),
+        answerTest: () => transfer.answerTest({ hub, request, signal }),
+        give: () => transfer.give({ hub, request, file, signal, onProgress }),
+        receive: () =>
+          transfer.receive({
+            hub,
+            peer: 'peer',
+            item,
+            folder: 'probe',
+            storeAs: crypto.randomUUID(),
+            signal,
+            onProgress,
+          }),
+      }[way]();
+      return Promise.race([
+        ends.then(
+          () => 'worked',
+          (error) => `${error.code}, ${error.stage}`,
+        ),
+        globalThis.soon(4000).then(() => 'still waiting'),
+      ]);
+    };
+  });
+  await page.goto(`${server.base}/constants.js`);
+  return page;
+}
+
+test('an interruption of the server connection is told as such, but only until an answer arrives', async () => {
+  const page = await probe();
+  const result = await page.evaluate(async () => {
+    const { Hub, use, answerTo } = globalThis;
+    const cut = () =>
+      new Hub(function () {
+        this.interrupt();
+      });
+    const answered = () =>
+      new Hub(async function ({ t, sid, sdp }) {
+        if (t === 'ice') return;
+        this.say('answer', { sid, sdp: await answerTo(sdp) });
+        this.interrupt();
+      });
+    const asked = async (way) => [way, await Promise.all([use(way, cut()), use(way, new Hub()), use(way, answered())])];
+    const answering = async (way) => [way, await Promise.all([use(way, cut()), use(way, new Hub())])];
+    return Object.fromEntries(
+      await Promise.all([asked('testConnection'), asked('receive'), answering('answerTest'), answering('give')]),
+    );
+  });
+  const asked = ['blocked, server', 'blocked, silent', 'blocked, blocked'];
+  const answering = ['blocked, server', 'blocked, blocked'];
+  assert.deepEqual(result, { testConnection: asked, receive: asked, answerTest: answering, give: answering });
+  await page.close();
+  passed++;
+});
+
+test('signalling that hangs keeps nobody waiting longer than the time limit, and a cancel ends it at once', async () => {
+  const page = await probe();
+  const result = await page.evaluate(async () => {
+    const { Hub, use, soon } = globalThis;
+    const hang = async (way, isCancelled) => {
+      let release;
+      const pending = new Promise((resolve) => {
+        release = resolve;
+      });
+      const controller = new AbortController();
+      const hub = new Hub(({ t }) => {
+        if (t === 'ice') return;
+        if (isCancelled) controller.abort();
+        return pending;
+      });
+      const [end] = (await use(way, hub, controller.signal)).split(',');
+      // The late result must not start anything.
+      const before = hub.sent.length;
+      release();
+      await soon(100);
+      return hub.sent.length === before ? end : 'went on';
+    };
+    const both = async (way) => [way, await Promise.all([hang(way, false), hang(way, true)])];
+    return Object.fromEntries(await Promise.all(['testConnection', 'answerTest', 'give', 'receive'].map(both)));
+  });
+  const ends = ['blocked', 'cancelled'];
+  assert.deepEqual(result, { testConnection: ends, answerTest: ends, give: ends, receive: ends });
+  await page.close();
+  passed++;
+});
+
+test('a test whose request was lost with the server connection says so, after it is back', async () => {
+  const { page } = laptop;
+  await details(page);
+  await later(page);
+  await later(phone.page);
+  await page.evaluate(() => {
+    const send = WebSocket.prototype.send;
+    WebSocket.prototype.send = function (data) {
+      if (!data.includes('"signal"')) return send.call(this, data);
+      WebSocket.prototype.send = send;
+      this.close(); // a real interruption, just before the request goes out
+    };
+  });
+  await button(page, 'Android phone').click();
+  await page.locator('#own-connection', { hasText: 'is not connected' }).waitFor();
+  await page.locator('#own-connection', { hasText: 'is connected' }).waitFor();
+  await row(page, 'Android phone')
+    .getByRole('button', { name: /^Testing/ })
+    .waitFor();
+  await row(page, 'Android phone')
+    .locator('.problem', { hasText: "This device lost its connection to Ferry's server" })
+    .waitFor();
+  assert.equal(await page.getByText("didn't answer").count(), 0);
   passed++;
 });
 

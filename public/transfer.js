@@ -31,10 +31,19 @@ class Link {
   #timer;
   #look;
   #sightings = sightings();
+  #wasOffline = false;
+  #done = new AbortController();
   /** `onLook` gets what the browser says about the connection, about once a second. */
   constructor(hub, peer, sid, onLook) {
     this.onLook = onLook;
     this.hub = hub;
+    // It can be back before anyone notices, but what was sent in between is gone.
+    const notice = () => {
+      if (!this.isAnswered) this.#wasOffline = true;
+    };
+    if (!hub.online) notice();
+    hub.addEventListener('devices', () => hub.online || notice(), { signal: this.#done.signal });
+    hub.addEventListener('ready', notice, { signal: this.#done.signal }); // it only comes after being offline
     this.peer = peer;
     this.sid = sid;
     this.pc = new RTCPeerConnection({ iceServers: [{ urls: STUN_SERVERS }] });
@@ -68,10 +77,25 @@ class Link {
   /** 'blocked' only means that no channel opened. Say what was missing. */
   #stageOf(code) {
     if (code !== 'blocked' || this.isAnswered) return code;
-    return this.hub.online ? 'silent' : 'server';
+    if (this.#wasOffline) return 'server';
+    return this.isAsked ? 'blocked' : 'silent';
   }
+  /** The answer to our question. From here on the server is not needed any more. */
   async remote(sdp) {
     this.isAnswered = true;
+    await this.#take(sdp);
+  }
+  /** Answer a question. We can't know whether the answer arrived, only whether we were offline meanwhile. */
+  answer(sdp) {
+    this.isAsked = true;
+    const steps = async () => {
+      await this.#take(sdp);
+      await this.pc.setLocalDescription();
+      await this.hub.signal(this.peer, { t: 'answer', sid: this.sid, sdp: this.pc.localDescription.toJSON() });
+    };
+    return Promise.race([steps(), this.failed]);
+  }
+  async #take(sdp) {
     this.#sightings.addAll('there', sdp?.sdp);
     await this.pc.setRemoteDescription(sdp);
     this.#ready = true;
@@ -112,6 +136,7 @@ class Link {
   }
   close() {
     this.stopLooking();
+    this.#done.abort();
     clearTimeout(this.#timer);
     this.hub.removeEventListener('peer:ice', this.onIce);
     if (this.channel) this.channel.onclose = null;
@@ -164,9 +189,11 @@ export async function receive({ hub, peer, item, folder, storeAs, signal, onProg
         },
         { signal: reply.signal },
       );
-      await link.pc.setLocalDescription();
-      await hub.signal(peer, { t: 'want', sid, item: item.id, sdp: link.pc.localDescription.toJSON() });
-
+      const ask = async () => {
+        await link.pc.setLocalDescription();
+        await hub.signal(peer, { t: 'want', sid, item: item.id, sdp: link.pc.localDescription.toJSON() });
+      };
+      await guard(ask());
       const channel = await guard(opened);
       let received = have,
         confirmed = have;
@@ -242,9 +269,7 @@ export async function give({ hub, request, file, reopen, signal, onProgress, onL
     const opened = new Promise((resolve) => {
       link.pc.ondatachannel = ({ channel }) => resolve(link.use(channel));
     });
-    await link.remote(request.sdp);
-    await link.pc.setLocalDescription();
-    await hub.signal(peer, { t: 'answer', sid, sdp: link.pc.localDescription.toJSON() });
+    await link.answer(request.sdp);
     const channel = await Promise.race([opened, link.failed]);
 
     let confirmed = -1,
@@ -378,9 +403,7 @@ export async function answerTest({ hub, request, signal }) {
         link.use(channel);
       };
     });
-    await link.remote(request.sdp);
-    await link.pc.setLocalDescription();
-    await hub.signal(peer, { t: 'answer', sid, sdp: link.pc.localDescription.toJSON() });
+    await link.answer(request.sdp);
     const facts = await Promise.race([answered, link.failed]);
     setTimeout(() => link.close(), LINGER); // the last answer is still on its way
     return facts;

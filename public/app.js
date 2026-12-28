@@ -167,7 +167,7 @@ function endSession() {
   outbox = [];
   shares = [];
   unstored = [];
-  for (const map of [inbox, giving, partLists, progressNodes, known, ways, notes, connectionNodes, answeredAt])
+  for (const map of [inbox, giving, partLists, progressNodes, known, moving, notes, connectionNodes, answeredAt])
     map.clear();
   for (const id of [
     'connections',
@@ -846,6 +846,7 @@ async function onWant({ detail: request }) {
   }
   const key = `${item.id}:${request.from}`;
   const turn = Symbol();
+  const run = { key, peer: request.from };
   giving.set(key, { have: 0, turn });
   const controller = new AbortController();
   uploads.add(controller);
@@ -871,8 +872,8 @@ async function onWant({ detail: request }) {
           progress(key, have, item.size);
         }
       },
-      onLook: (facts, seen) => looked(key, request.from, facts, seen),
-    });
+      onLook: (facts, seen) => looked(run, facts, seen),
+    }).finally(() => stopped(run));
     recordSpeed(request.from, key);
   } catch (error) {
     console.info('Sending stopped:', error.code);
@@ -1121,7 +1122,8 @@ async function fetchEntry(entry, signal) {
     const { file, text, isOpen, isUnread: _, ...saved } = entry;
     await db.put('inbox', saved);
     const before = entry.have;
-    let isMoved = false;
+    const run = { key: entry.id, peer: entry.peer };
+    let isMoved = entry.item.size === 0; // it has nothing to move, but the other device says so
     try {
       await receive({
         hub,
@@ -1135,8 +1137,8 @@ async function fetchEntry(entry, signal) {
           entry.have = have;
           progress(entry.id, have, entry.item.size);
         },
-        onLook: (facts, seen) => looked(entry.id, entry.peer, facts, seen),
-      });
+        onLook: (facts, seen) => looked(run, facts, seen),
+      }).finally(() => stopped(run)); // at once, not after a pause before the next try
       if (isMoved) recordSpeed(entry.peer, entry.id);
       entry.state = 'saved';
       await db.put('inbox', { ...saved, state: 'saved', have: entry.have });
@@ -1145,8 +1147,8 @@ async function fetchEntry(entry, signal) {
       render();
       return save(entry);
     } catch (error) {
-      if (error.code === 'cancelled') return;
       recordProblem(entry.peer, error);
+      if (error.code === 'cancelled') return;
       if (error.code === 'unread') {
         entry.state = 'paused'; // it lists the file again when it can read it, and onItems continues
         entry.problem = `${nameOf(entry.peer) || 'The other device'} can’t read this file right now. What has arrived is kept, and it continues by itself.`;
@@ -1260,31 +1262,39 @@ function cancel(entry) {
 
 /* ---------- how the devices are connected ----------
    Only in the memory of this page. It is never sent anywhere, and gone when the page closes or the user signs out. */
-const known = new Map(); // device -> { way, transport, delay, speed, seen, at, stage, isTest }
-const ways = new Map(); // transfer -> way
+const known = new Map(); // device -> { way, transport, delay, speed, seen, at, stage, isTest, isCancelled }
+const moving = new Set(); // { key, peer, way } of each transfer that is connected right now
+const wayOf = (key) => [...moving].findLast((run) => run.key === key)?.way;
+const isMovingWith = (peer) => [...moving].some((run) => run.peer === peer);
 const notes = new Map(); // device -> why it could not be tested: 'reload' or 'busy'. That is no result.
 /** Keep what is new about a device. Without a `stage` it worked. */
 function record(peer, facts, stage) {
   if (ended || !hub.device(peer)) return;
   notes.delete(peer);
-  known.set(peer, { ...known.get(peer), isTest: false, ...facts, stage, at: Date.now() });
+  known.set(peer, { ...known.get(peer), isTest: false, isCancelled: false, ...facts, stage, at: Date.now() });
   renderConnections();
 }
 function recordProblem(peer, { code, stage, seen }) {
-  if (code !== 'cancelled') record(peer, seen && { seen }, stage);
+  if (code === 'cancelled') record(peer, { isCancelled: true });
+  else record(peer, seen && { seen }, stage);
 }
-/** While something moves: what the browser says about the connection. */
-function looked(key, peer, facts, seen) {
+/** While something moves: what the browser says about the connection. Each `run` has to end with stopped(run). */
+function looked(run, facts, seen) {
+  const { key, peer } = run;
   if (ended || !hub.device(peer)) return;
-  ways.set(key, facts.way);
+  run.way = facts.way;
+  moving.add(run);
   known.set(peer, { ...known.get(peer), ...facts, seen });
   const node = progressNodes.get(key);
   if (node?.last) progress(key, ...node.last); // the speed has to fall when nothing comes any more
   renderConnections();
 }
+/** However it ended. Another transfer with the same device may still run. */
+function stopped(run) {
+  if (moving.delete(run)) renderConnections();
+}
 /** It went well. A small file is gone too fast to have a speed, so the one before stays. */
 function recordSpeed(peer, key) {
-  ways.delete(key);
   const speed = progressNodes.get(key)?.meter.speed;
   record(peer, speed ? { speed } : {});
 }
@@ -1379,7 +1389,8 @@ function renderConnections() {
     node.button.setAttribute('aria-disabled', !!tests.peer);
     node.list.hidden = !facts;
     if ((device.protocol ?? 1) >= ANSWERS_TESTS && notes.get(device.id) === 'reload') notes.delete(device.id);
-    const stage = notes.get(device.id) ?? facts?.stage;
+    const isMoving = isMovingWith(device.id);
+    const stage = notes.get(device.id) ?? (isMoving ? undefined : facts?.stage);
     node.problem.hidden = !stage;
     node.problem.classList.toggle('problem', !notes.has(device.id));
     setText(node.problem, stage ? problemText(stage, facts?.seen).join(' ') : '');
@@ -1390,10 +1401,8 @@ function renderConnections() {
     setText(node.transport, facts.transport ?? 'Not known');
     setText(node.delay, delayText(facts.delay));
     setText(node.speed, speedText(facts.speed));
-    setText(
-      node.result,
-      !time ? 'Moving now' : facts.stage ? `The ${what} at ${time} failed` : `The ${what} at ${time} worked`,
-    );
+    const how = facts.isCancelled ? 'was cancelled' : facts.stage ? 'failed' : 'worked';
+    setText(node.result, isMoving ? 'Moving now' : time ? `The ${what} at ${time} ${how}` : 'None yet');
   }
 }
 function connectionRow(id) {
@@ -1422,7 +1431,13 @@ $('copy-details').onclick = async () => {
   if (!hub || ended) return;
   const devices = hub.others.map(({ id, kind, online, protocol }) => {
     const facts = known.get(id);
-    return { kind, isOpen: online, protocol, known: facts && { ...facts, ago: Date.now() - facts.at } };
+    return {
+      kind,
+      isOpen: online,
+      protocol,
+      isMoving: isMovingWith(id),
+      known: facts && { ...facts, ago: Date.now() - facts.at },
+    };
   });
   const browser = browserOf(navigator.userAgent);
   try {
@@ -1452,7 +1467,7 @@ function progress(key, have, size) {
   if (speed !== null) meter.speed = speed;
   // This runs for every piece that arrives. Nobody can read a number that changes so often.
   if (!(performance.now() - meter.shownAt < LOOK_EVERY * 0.9)) {
-    meter.text = transferText({ way: ways.get(key), speed, left });
+    meter.text = transferText({ way: wayOf(key), speed, left });
     meter.shownAt = performance.now();
   }
   setText(node.pace, meter.text);

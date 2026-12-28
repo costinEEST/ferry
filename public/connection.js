@@ -36,7 +36,8 @@ const groups = (address) => {
     tail === undefined ? left : [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill('0'), ...right];
   return all.map((group) => Number.parseInt(group, 16));
 };
-/** The network that an address belongs to, if the address alone says so. */
+/** The start of an address, as far as home networks usually share it. The browser doesn't give the real size of the
+    network, and a VPN or a divided network can use the same numbers. So a match is a hint and no proof. */
 function networkOf(address) {
   const v4 = /^(\d+)\.(\d+)\.(\d+)\.\d+$/.exec(address ?? '');
   if (v4) {
@@ -54,7 +55,7 @@ function networkOf(address) {
 }
 
 /** The connection in use, from RTCPeerConnection.getStats(). What the browser doesn't say is null.
-    `way` is 'same' (network), 'direct' or 'relay'; `delay` is in milliseconds, there and back. */
+    `way` is 'likely' (the same network), 'direct' or 'relay'; `delay` is in milliseconds, there and back. */
 export function readStats(report) {
   const none = { way: null, transport: null, delay: null };
   const all = new Map();
@@ -73,12 +74,12 @@ export function readStats(report) {
   const [local, remote] = [all.get(pair.localCandidateId), all.get(pair.remoteCandidateId)];
   const types = [local?.candidateType, remote?.candidateType];
   const network = networkOf(local?.address ?? local?.ip);
-  const isSame =
+  const isLikely =
     types.every((type) => type === 'host') && network !== null && network === networkOf(remote?.address ?? remote?.ip);
   const transport = String(local?.protocol ?? '').toUpperCase();
   const seconds = pair.currentRoundTripTime;
   return {
-    way: types.includes('relay') ? 'relay' : isSame ? 'same' : types.every(Boolean) ? 'direct' : null,
+    way: types.includes('relay') ? 'relay' : isLikely ? 'likely' : types.every(Boolean) ? 'direct' : null,
     transport: /^(UDP|TCP)$/.test(transport) ? transport : null,
     delay: Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : null,
   };
@@ -113,7 +114,7 @@ export function speedometer() {
 /* ---------- words ---------- */
 const UNKNOWN = 'Not known';
 export const wayText = (way) =>
-  ({ same: 'Direct, same network', direct: 'Direct', relay: 'Through a relay' })[way] ?? UNKNOWN;
+  ({ likely: 'Direct, likely same network', direct: 'Direct', relay: 'Through a relay' })[way] ?? UNKNOWN;
 export const delayText = (ms) => (ms == null ? UNKNOWN : ms < 1 ? 'Under 1 ms' : `${Math.round(ms)} ms`);
 export const speedText = (speed) => (speed == null ? UNKNOWN : `${formatSize(Math.round(speed))}/s`);
 export function leftText(seconds) {
@@ -129,7 +130,10 @@ export const transferText = ({ way = null, speed = null, left = null }) =>
 
 const STAY = 'keep Ferry open and the screen on, on both devices, then try again.';
 const PROBLEMS = {
-  server: ["This device lost its connection to Ferry's server.", 'Check the internet connection here.'],
+  server: [
+    "This device lost its connection to Ferry's server, so the other one may not have got its message.",
+    'Try again. If it happens again, check the internet connection here.',
+  ],
   silent: ["The other device didn't answer.", 'Look at Ferry there, or reload it, then try again.'],
   closed: ['Ferry is not open there any more.', 'Open it there, then try again.'],
   lost: ['The connection ended early.', `If you didn't cancel it, ${STAY}`],
@@ -196,10 +200,11 @@ export const agoText = (ms) => (ms < 60_000 ? 'less than a minute ago' : `${Math
 export function reportText({ version, browser, isOnline, devices }) {
   const yes = (value) => (value === undefined ? UNKNOWN.toLowerCase() : value ? 'yes' : 'no');
   const lines = [`Ferry ${version}, ${browser}`, `Connected to Ferry's server: ${yes(isOnline)}`];
-  for (const [i, { kind, isOpen, protocol, known }] of devices.entries()) {
+  for (const [i, { kind, isOpen, protocol, known, isMoving }] of devices.entries()) {
     const type = kind === 'mobile' ? 'phone or tablet' : 'computer';
     lines.push('', `Device ${i + 1} (${type})`, `Ferry open there: ${yes(isOpen)}`);
     if (isOpen) lines.push(`Protocol there: ${protocol}`);
+    if (isMoving) lines.push('A file is moving now');
     if (!known) {
       lines.push('No connection since this page was opened');
       continue;
@@ -212,7 +217,7 @@ export function reportText({ version, browser, isOnline, devices }) {
     );
     if (known.at)
       lines.push(
-        `Last result: ${known.stage ? 'failed' : 'worked'}, ${known.isTest ? 'test' : 'transfer'}, ${agoText(known.ago)}`,
+        `Last result: ${known.isCancelled ? 'cancelled' : known.stage ? 'failed' : 'worked'}, ${known.isTest ? 'test' : 'transfer'}, ${agoText(known.ago)}`,
       );
     if (known.stage) lines.push(`Problem: ${problemText(known.stage, known.seen).join(' ')}`);
     if (known.seen)

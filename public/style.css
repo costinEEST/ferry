@@ -470,7 +470,7 @@ legend {
 .crossing {
   grid-column: 1 / -1;
   display: grid;
-  grid-template-columns: auto 1fr auto;
+  grid-template-columns: minmax(0, auto) minmax(4rem, 1fr) minmax(0, auto);
   align-items: center;
   gap: 0.75rem;
   margin-top: 0.5rem;
@@ -479,9 +479,7 @@ legend {
 }
 .crossing > span {
   max-width: 9rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 .crossing > .way {
   grid-column: 1 / -1;

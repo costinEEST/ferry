@@ -168,7 +168,7 @@ The destination never gets wider by itself. When a share for one device expires 
 
 ### See how your devices are connected
 
-While a file moves, a line under it shows the way it takes and how fast: "Direct, same network, 38 MB/s, about 2 min left".
+While a file moves, a line under it shows the way it takes and how fast: "Direct, likely same network, 38 MB/s, about 2 min left".
 
 Open **Connection details** on the page for more. For each of your other devices it shows whether Ferry is open there, the last connection, its delay and speed, and what went wrong last. **Test connection** connects to a device that has Ferry open, sends five tiny messages and closes again. It touches no files and needs no other step on that device.
 
@@ -176,7 +176,7 @@ Open **Connection details** on the page for more. For each of your other devices
 
 | Word | Meaning |
 |---|---|
-| Direct, same network | Both devices used an address of the same local network |
+| Direct, likely same network | The addresses of both devices start with the same numbers, as in most homes. That is a strong hint and no proof: a VPN or a divided network can look the same |
 | Direct | The devices reached each other without anything in between. It may still be the same network: browsers often hide the addresses that would show it |
 | Not known | The browser didn't say |
 
@@ -234,7 +234,7 @@ sequenceDiagram
 |---|---|
 | "No direct connection could be made" | Use the same Wi-Fi or hotspot on both devices, not guest Wi-Fi. If Ferry suggests it, open **Connection details** and choose **Allow local connections** on both. See below for why it asks for the microphone. |
 | "The other device didn't answer" | Its page is probably asleep. Look at Ferry there with the screen on, or reload it. |
-| "This device lost its connection to Ferry's server" | Check the internet connection on this device. The devices need it to find each other. |
+| "This device lost its connection to Ferry's server" | It may only have been for a moment, while the devices were finding each other through the server. Try again. If it happens again, check the internet connection on this device. |
 | "The connection ended early" | Someone cancelled it, or a device went to sleep or changed networks. Keep Ferry open and the screen on, then try again. A file continues where it stopped. |
 | "The connection was made, but then nothing came through" | The same. If it happens again, move closer to the Wi-Fi or use a hotspot. |
 | "Ferry is not open there any more" | Open Ferry on the other device. |
