@@ -167,18 +167,7 @@ function endSession() {
   outbox = [];
   shares = [];
   unstored = [];
-  for (const map of [
-    inbox,
-    giving,
-    partLists,
-    progressNodes,
-    known,
-    moving,
-    checking,
-    notes,
-    connectionNodes,
-    answeredAt,
-  ])
+  for (const map of [inbox, giving, partLists, progressNodes, known, moving, runs, notes, connectionNodes, answeredAt])
     map.clear();
   for (const id of [
     'connections',
@@ -465,7 +454,8 @@ async function loadSaved() {
       forget(entry);
       continue;
     }
-    if (entry.state !== 'saved') entry.state = 'paused';
+    // What stopped halfway continues. What was wrong twice waits until someone asks for it again.
+    if (entry.state !== 'saved' && entry.state !== 'failed') entry.state = 'paused';
     inbox.set(entry.id, entry);
     if (entry.state === 'saved' && isText(entry.item)) await readText(entry);
   }
@@ -856,9 +846,8 @@ async function onWant({ detail: request }) {
     if (isUnread(item)) return refuse('unread');
   }
   const key = `${item.id}:${request.from}`;
-  const turn = Symbol();
-  const run = { key, peer: request.from };
-  giving.set(key, { have: 0, turn });
+  const run = startRun(key, request.from);
+  giving.set(key, { have: 0 });
   const controller = new AbortController();
   uploads.add(controller);
   render();
@@ -878,7 +867,7 @@ async function onWant({ detail: request }) {
         }),
       signal: controller.signal,
       onProgress: (have) => {
-        if (giving.get(key)?.turn === turn) {
+        if (!run.isReplaced && giving.has(key)) {
           giving.get(key).have = have;
           progress(key, have, item.size);
         }
@@ -886,13 +875,13 @@ async function onWant({ detail: request }) {
       onLook: (facts, seen) => looked(run, facts, seen),
       onCheck: () => startChecking(run, item.size),
     }).finally(() => stopped(run));
-    recordSpeed(request.from, key);
+    if (!run.isReplaced) recordSpeed(request.from, key);
   } catch (error) {
     console.info('Sending stopped:', error.code);
-    recordProblem(request.from, error);
+    if (!run.isReplaced) recordProblem(request.from, error); // or it would hide how the newer one is going
   }
   uploads.delete(controller);
-  if (giving.get(key)?.turn === turn) giving.delete(key);
+  if (!run.isReplaced) giving.delete(key);
   await sweep();
   render();
 }
@@ -1120,6 +1109,18 @@ function download(entry) {
     });
 }
 
+/** Someone asks for it once more, so it may also be wrong once more. */
+async function tryAgain(entry) {
+  if (running.has(entry.id)) return;
+  Object.assign(entry, { isSecondTry: false, problem: null });
+  await keepEntry(entry, 'paused'); // if the other device isn't there now, it still counts after a reload
+  if (inbox.get(entry.id) === entry) download(entry);
+}
+/** Its record, without what belongs to this page only. */
+const recordOf = ({ file, text, isOpen, isUnread: _, ...record }) => record;
+const keepEntry = (entry, state) =>
+  db.put('inbox', { ...recordOf(entry), state }).catch((error) => console.info('Not stored:', error));
+
 async function fetchEntry(entry, signal) {
   const PROBLEMS = {
     lost: 'The connection kept dropping. What has arrived is kept.',
@@ -1137,10 +1138,10 @@ async function fetchEntry(entry, signal) {
     } // onItems resumes it
     entry.state = 'moving';
     render();
-    const { file, text, isOpen, isUnread: _, ...saved } = entry;
+    const saved = recordOf(entry);
     await db.put('inbox', saved);
     const before = entry.have;
-    const run = { key: entry.id, peer: entry.peer };
+    const run = startRun(entry.id, entry.peer);
     let isMoved = entry.item.size === 0; // it has nothing to move, but the other device says so
     try {
       const { isChecked } = await receive({
@@ -1175,16 +1176,18 @@ async function fetchEntry(entry, signal) {
         return;
       }
       if (error.code === 'different') {
-        await discardPart(entry);
-        // Once more from the start. This is stored with the file, so that a lost connection or a reload in between
-        // doesn't make it go on for ever.
-        entry.isSecondTry = !entry.isSecondTry;
-        if (entry.isSecondTry) {
-          toast(
-            `${isText(entry.item) ? 'A text' : entry.item.name} did not arrive as it was. Ferry gets it once more.`,
-          );
-          continue;
-        }
+        if (signal.aborted) return;
+        // Once more from the start, by itself. All of this is stored before the wrong copy goes, so that a lost
+        // connection or a reload at any moment doesn't make it go on for ever.
+        const isLast = entry.isSecondTry;
+        const wrong = entry.storeAs;
+        Object.assign(entry, { isSecondTry: true, have: 0, storeAs: crypto.randomUUID() });
+        if (isLast) Object.assign(entry, { state: 'failed', problem: PROBLEMS.different });
+        await keepEntry(entry, entry.state);
+        await removeFile(folder, wrong);
+        if (isLast) return;
+        toast(`${isText(entry.item) ? 'A text' : entry.item.name} did not arrive as it was. Ferry gets it once more.`);
+        continue;
       }
       if (error.code !== 'lost' && error.code !== 'blocked') {
         entry.state = 'failed';
@@ -1296,7 +1299,15 @@ function cancel(entry) {
    Only in the memory of this page. It is never sent anywhere, and gone when the page closes or the user signs out. */
 const known = new Map(); // device -> { way, transport, delay, speed, seen, at, stage, isTest, isCancelled }
 const moving = new Set(); // { key, peer, way } of each transfer that is connected right now
-const wayOf = (key) => [...moving].findLast((run) => run.key === key)?.way;
+/* A transfer can still be ending when the next one of the same file to the same device begins. From then on only the
+   new one counts for what the page shows. */
+const runs = new Map(); // key -> the newest { key, peer, way, isChecking, isReplaced }
+function startRun(key, peer) {
+  const run = { key, peer };
+  if (runs.has(key)) runs.get(key).isReplaced = true;
+  runs.set(key, run);
+  return run;
+}
 const isMovingWith = (peer) => [...moving].some((run) => run.peer === peer);
 const notes = new Map(); // device -> why it could not be tested: 'reload' or 'busy'. That is no result.
 /** Keep what is new about a device. Without a `stage` it worked. */
@@ -1313,7 +1324,7 @@ function recordProblem(peer, { code, stage, seen }) {
 /** While something moves: what the browser says about the connection. Each `run` has to end with stopped(run). */
 function looked(run, facts, seen) {
   const { key, peer } = run;
-  if (ended || !hub.device(peer)) return;
+  if (ended || run.isReplaced || !hub.device(peer)) return;
   run.way = facts.way;
   moving.add(run);
   known.set(peer, { ...known.get(peer), ...facts, seen });
@@ -1321,14 +1332,14 @@ function looked(run, facts, seen) {
   if (node?.last) progress(key, ...node.last); // the speed has to fall when nothing comes any more
   renderConnections();
 }
-const checking = new Set(); // the keys of transfers that are only being compared
-function startChecking({ key }, size) {
-  checking.add(key);
-  progress(key, size, size);
+/** Everything has arrived, and is only being compared now. */
+function startChecking(run, size) {
+  run.isChecking = true;
+  if (!run.isReplaced) progress(run.key, size, size);
 }
 /** However it ended. Another transfer with the same device may still run. */
 function stopped(run) {
-  checking.delete(run.key);
+  if (!run.isReplaced) runs.delete(run.key);
   if (moving.delete(run)) renderConnections();
 }
 /** It went well. A small file is gone too fast to have a speed, so the one before stays. */
@@ -1499,7 +1510,7 @@ function progress(key, have, size) {
   node.line.style.width = `${part * 100}%`;
   node.boat.style.left = `calc((100% - 30px) * ${part})`;
   node.route.setAttribute('aria-valuenow', Math.round(part * 100));
-  if (checking.has(key)) {
+  if (runs.get(key)?.isChecking) {
     // An empty file has a full bar here too.
     node.line.style.width = '100%';
     node.boat.style.left = 'calc(100% - 30px)';
@@ -1514,7 +1525,7 @@ function progress(key, have, size) {
   if (speed !== null) meter.speed = speed;
   // This runs for every piece that arrives. Nobody can read a number that changes so often.
   if (!(performance.now() - meter.shownAt < LOOK_EVERY * 0.9)) {
-    meter.text = transferText({ way: wayOf(key), speed, left });
+    meter.text = transferText({ way: runs.get(key)?.way, speed, left });
     meter.shownAt = performance.now();
   }
   setText(node.pace, meter.text);
@@ -1692,7 +1703,7 @@ function render() {
       if (state === 'failed') {
         text.textContent = entry.problem;
         text.classList.add('problem');
-        buttons = [main('Try again', () => download(entry)), plain('Cancel', () => cancel(entry))];
+        buttons = [main('Try again', () => tryAgain(entry)), plain('Cancel', () => cancel(entry))];
       }
       if (state === 'saved') {
         const clear = plain('Clear', () => forget(entry).then(render));

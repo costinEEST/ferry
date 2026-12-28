@@ -137,6 +137,7 @@ class Link {
   /** Fail unless this is called again in time. */
   expect(ms, code) {
     clearTimeout(this.#timer);
+    if (this.#done.signal.aborted) return; // closed
     this.#timer = setTimeout(() => this.fail(code, this.opened ? 'stalled' : undefined), ms);
   }
   use(channel) {
@@ -162,13 +163,18 @@ class Link {
     if (this.onLook) this.onLook(facts, this.seen);
     return facts;
   }
-  /** It is done, although the connection stays for the last message. */
-  stopLooking() {
+  #stopListening() {
     clearInterval(this.#look);
     this.onLook = null;
+    if (this.channel) this.channel.onmessage = null;
+  }
+  /** It is done. The connection stays a moment for our last message, but what still arrives has no meaning any more. */
+  finish() {
+    this.#stopListening();
+    setTimeout(() => this.close(), LINGER);
   }
   close() {
-    this.stopLooking();
+    this.#stopListening();
     this.#done.abort();
     clearTimeout(this.#timer);
     this.hub.removeEventListener('peer:ice', this.onIce);
@@ -302,12 +308,8 @@ export async function receive({ hub, peer, item, folder, storeAs, signal, onProg
       );
     }
     // Nothing more is needed from the other device, and it can hang up now. Give our last message time to reach it.
-    if (link) {
-      const l = link;
-      link = null;
-      l.stopLooking();
-      setTimeout(() => l.close(), LINGER);
-    }
+    link?.finish();
+    link = null;
     await guard(
       new Promise((resolve) => {
         onDisk = (d) => {
@@ -437,8 +439,7 @@ export async function give({ hub, request, file, reopen, signal, onProgress, onL
       await until(() => isSame !== undefined);
       if (!isSame) throw new TransferError('different');
     }
-    link.stopLooking();
-    setTimeout(() => link.close(), LINGER);
+    link.finish();
   } catch (error) {
     link.close();
     throw error instanceof TransferError ? error : new TransferError('lost');
@@ -524,7 +525,7 @@ export async function answerTest({ hub, request, signal }) {
     });
     await link.answer(request.sdp);
     const facts = await Promise.race([answered, link.failed]);
-    setTimeout(() => link.close(), LINGER); // the last answer is still on its way
+    link.finish(); // the last answer is still on its way
     return facts;
   } catch (error) {
     link.close();

@@ -170,7 +170,7 @@ The destination never gets wider by itself. When a share for one device expires 
 
 When everything has arrived, both devices compare the file. For a moment the page says "Checking…", then the device that received it shows "Identical to the original", and the one that sent it shows "(checked)" after the other's name. You don't have to do anything.
 
-If the copy is not identical, Ferry throws it away and gets the file once more from the start. If that fails too, it stops and says so. A copy that failed the check is never saved to your downloads.
+If the copy is not identical, Ferry throws it away and gets the file once more from the start. If that fails too, it stops and says so, also after you reload the page, until you press **Try again**. A copy that failed the check is never saved to your downloads.
 
 "Not checked" means that the other device still has a page open from before version 1.6. The file arrived as it always did. Reload Ferry there to have the next one compared.
 

@@ -8,7 +8,7 @@ import { BLOCK } from '../../public/constants.js';
 import { PHONE, pairingCode, ready, signIn, signOut, startBrowsers } from '../helpers/browser.mjs';
 import { startServer } from '../helpers/server.mjs';
 
-const TESTS = 13;
+const TESTS = 18;
 const DISK = readFileSync(new URL('../../public/disk.js', import.meta.url), 'utf8');
 let server;
 let browsers;
@@ -46,6 +46,13 @@ before(async () => {
     await context.addInitScript(() => {
       // Pages that were told to be impatient give up after 1.5 seconds of silence instead of 20.
       const { setTimeout } = globalThis;
+      globalThis.sockets = [];
+      globalThis.WebSocket = class extends WebSocket {
+        constructor(...args) {
+          super(...args);
+          globalThis.sockets.push(this);
+        }
+      };
       globalThis.setTimeout = (run, ms, ...rest) =>
         setTimeout(run, ms === 20_000 && globalThis.isImpatient ? 1500 : ms, ...rest);
     });
@@ -281,6 +288,230 @@ test('a file that is stored wrongly twice is not saved, and can be tried again',
   assert.equal(await contentOf(download), sha(data));
   await arrived('Broken disk.bin');
   await removeAll();
+  passed++;
+});
+
+const wrongPrint = (yes) =>
+  L.evaluate((yes) => {
+    globalThis.change = yes
+      ? (data) => (typeof data === 'string' && data.startsWith('{"print"') ? JSON.stringify({ print: 'wrong' }) : data)
+      : null;
+  }, yes);
+/** Both pages have met again, and the phone has seen the list. */
+async function meetAgain() {
+  await openAgain(P);
+  await P.locator('#status', { hasText: 'connected' }).waitFor();
+  await offer(`Met ${Math.random()}.txt`, 1);
+}
+/** How often the phone has asked for a file, by the laptop's count of connections it answered. */
+const countAnswers = () =>
+  L.evaluate(() => {
+    const isCounting = globalThis.answers !== undefined;
+    globalThis.answers = 0;
+    if (isCounting) return;
+    globalThis.RTCPeerConnection = class extends RTCPeerConnection {
+      constructor(...args) {
+        super(...args);
+        globalThis.answers++;
+      }
+    };
+  });
+const answers = () => L.evaluate(() => globalThis.answers);
+
+test('what was wrong twice stays stopped after a reload, until someone tries again', async () => {
+  const data = await offer('Always wrong.bin', 5000);
+  await countAnswers();
+  await wrongPrint(true);
+  await failsTwice('Always wrong.bin', data);
+  const failed = arrival('Always wrong.bin').locator('.problem', { hasText: 'not identical to the original, twice' });
+  for (let i = 0; i < 2; i++) {
+    await meetAgain();
+    await failed.waitFor();
+    assert.equal(await answers(), 2);
+    assert.deepEqual(await stored(), []);
+  }
+  // It may be wrong twice again.
+  const again = arrival('Always wrong.bin').getByRole('button', { name: 'Try again' });
+  await again.click();
+  await failed.waitFor({ state: 'detached' });
+  await failed.waitFor();
+  assert.equal(await answers(), 4);
+  // Asked for while the other device is away: it is remembered, and goes on when that is back.
+  await L.goto('about:blank');
+  await P.locator('#status', { hasText: 'No other device is open' }).waitFor();
+  await again.click();
+  await arrival('Always wrong.bin').locator('.detail', { hasText: 'Continues when' }).waitFor();
+  await openAgain(P);
+  await arrival('Always wrong.bin').locator('.detail', { hasText: 'Continues when' }).waitFor();
+  const download = P.waitForEvent('download');
+  await L.goto(server.base);
+  assert.equal(await contentOf(download), sha(data));
+  await arrived('Always wrong.bin');
+  await removeAll();
+  passed++;
+});
+
+test('a text that was wrong twice stays stopped too, and can be cancelled or withdrawn', async () => {
+  await countAnswers();
+  await wrongPrint(true);
+  const failed = P.locator('#arrivals .problem', { hasText: 'not identical to the original, twice' });
+  const send = async () => {
+    await L.getByRole('button', { name: 'Send text or a link' }).click();
+    await L.locator('#text').fill('Never right');
+    await L.locator('#text').press('Control+Enter');
+    await failed.waitFor();
+  };
+  await send();
+  await meetAgain();
+  await failed.waitFor();
+  assert.equal(await answers(), 2);
+  assert.equal(await P.getByText('Never right').count(), 0);
+  await L.locator('#sent li', { hasText: 'Never right' })
+    .getByRole('button', { name: /^Remove/ })
+    .click();
+  await failed.waitFor({ state: 'detached' });
+
+  const data = await offer('Cancelled.bin', 100);
+  await start('Cancelled.bin');
+  await failed.waitFor();
+  await meetAgain();
+  await wrongPrint(false);
+  await arrival('Cancelled.bin')
+    .getByRole('button', { name: /^Cancel/ })
+    .click();
+  const [download] = await Promise.all([P.waitForEvent('download'), start('Cancelled.bin')]);
+  assert.equal(await contentOf(download), sha(data));
+  await removeAll();
+  passed++;
+});
+
+test('a reload right after the first mismatch leaves exactly one more try', async () => {
+  const data = await offer('Once more.bin', 5000);
+  const earlier = await moved();
+  await countAnswers();
+  await wrongPrint(true);
+  // The phone loses the server at the moment it has compared, so the second try can't begin.
+  await P.evaluate(() => {
+    const { send } = RTCDataChannel.prototype;
+    RTCDataChannel.prototype.send = function (message) {
+      send.call(this, message);
+      if (!message.includes('"same"')) return;
+      globalThis.WebSocket = class extends EventTarget {}; // no way back in this page
+      for (const socket of globalThis.sockets) {
+        socket.onclose?.({ code: 1006 }); // now, and not a little later
+        socket.close();
+      }
+    };
+  });
+  await start('Once more.bin');
+  await arrival('Once more.bin').locator('.detail', { hasText: 'Continues when' }).waitFor();
+  assert.equal(await answers(), 1);
+  await openAgain(P);
+  await arrival('Once more.bin').locator('.problem', { hasText: 'not identical to the original, twice' }).waitFor();
+  assert.equal(await answers(), 2);
+  assert.equal((await moved()) - earlier, 2 * data.length);
+  await wrongPrint(false);
+  await removeAllFailed();
+  passed++;
+});
+
+test('messages that come after the comparison change nothing and cause no error', async () => {
+  for (const isRight of [true, false]) {
+    const name = `Late ${isRight}.bin`;
+    const data = await offer(name, 5000);
+    await wrongPrint(!isRight);
+    await L.evaluate(() => {
+      const { send, close } = {
+        send: RTCDataChannel.prototype.send,
+        close: RTCPeerConnection.prototype.close,
+      };
+      globalThis.late = 0;
+      RTCPeerConnection.prototype.close = function () {
+        setTimeout(() => close.call(this), 700);
+      };
+      RTCDataChannel.prototype.send = function (message) {
+        send.call(this, message);
+        if (typeof message !== 'string' || !message.includes('"print"')) return;
+        for (let ms = 5; ms < 500; ms += 5)
+          setTimeout(() => {
+            if (this.readyState !== 'open') return;
+            for (const more of ['{"here":true}', '{"busy":true}', '{"print":"x"}', '{"end":true}', 'nonsense'])
+              send.call(this, more);
+            // Only when the phone has compared, as it would count as part of the file before.
+            if (ms > 300) send.call(this, new Uint8Array(10));
+            globalThis.late++;
+          }, ms);
+      };
+      globalThis.onTime = () => {
+        RTCDataChannel.prototype.send = send;
+        RTCPeerConnection.prototype.close = close;
+      };
+    });
+    await start(name);
+    if (isRight) await arrived(name);
+    else await arrival(name).locator('.problem', { hasText: 'not identical to the original, twice' }).waitFor();
+    await P.waitForTimeout(800);
+    assert.ok((await L.evaluate(() => globalThis.late)) > 20);
+    assert.deepEqual(browsers.problems, []);
+    assert.deepEqual(await stored(), isRight ? [data.length] : []);
+    await L.evaluate(() => globalThis.onTime());
+    await wrongPrint(false);
+    if (isRight) await removeAll();
+    else await removeAllFailed();
+  }
+  passed++;
+});
+
+test('an older transfer of the same file that is still ending does not change what the new one shows', async () => {
+  const data = await offer('Again.bin', 50_000);
+  await L.evaluate(() => {
+    const { digest } = SubtleCrypto.prototype;
+    globalThis.held = [];
+    SubtleCrypto.prototype.digest = async function (name, bytes) {
+      const result = digest.call(this, name, bytes);
+      const what = bytes.byteLength > 1000 ? 'block' : 'end';
+      if (globalThis.holds.includes(what))
+        await new Promise((release) => {
+          globalThis.held.push(release);
+        });
+      return result;
+    };
+    globalThis.holds = ['end'];
+  });
+  const hold = (...what) =>
+    L.evaluate((what) => {
+      globalThis.holds = what;
+    }, what);
+  const release = (n) => L.evaluate((n) => globalThis.held[n](), n);
+  const isHeld = (n) => L.waitForFunction((n) => globalThis.held.length === n, n);
+  const shows = L.locator('#sent .detail');
+  await start('Again.bin');
+  await checking('Again.bin');
+  await isHeld(1);
+  await arrival('Again.bin')
+    .getByRole('button', { name: /^Cancel/ })
+    .click();
+  // The new one is still at the bytes, and the old one at its check.
+  await hold('block', 'end');
+  await start('Again.bin');
+  await isHeld(2);
+  await L.waitForTimeout(1200); // the page looks at the connection once a second
+  assert.equal(await shows.textContent(), '50 kB of 50 kB');
+  // Now the new one is at its check, and the old one ends.
+  await release(1);
+  await isHeld(3);
+  await checking('Again.bin');
+  await release(0);
+  await L.waitForTimeout(1200);
+  assert.equal(await shows.textContent(), 'Checking…');
+  const download = P.waitForEvent('download');
+  await release(2);
+  assert.equal(await contentOf(download), sha(data));
+  await arrived('Again.bin');
+  await details(L);
+  assert.match(await L.locator('#connections dd').last().textContent(), /worked$/);
+  await removeAll();
+  await openAgain(L);
   passed++;
 });
 
