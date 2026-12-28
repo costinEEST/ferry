@@ -1,6 +1,19 @@
 import {
+  browserOf,
+  delayText,
+  problemText,
+  reportText,
+  speedometer,
+  speedText,
+  transferText,
+  wayText,
+} from './connection.js';
+import {
   ACCOUNT_CHANNEL,
+  ANSWERS_TESTS,
   CLOSE,
+  LISTS_IN_PARTS,
+  LOOK_EVERY,
   MAX_FILE_NAME,
   MAX_ITEMS,
   MAX_NOTIFIED_NAME,
@@ -10,6 +23,9 @@ import {
   PUSH_LOCK_TIMEOUT,
   REOPEN_AFTER,
   SWEEP_EVERY,
+  TEST_ANSWER_PAUSE,
+  TEST_PAUSE,
+  VERSION,
 } from './constants.js';
 import { cleanCode, keysFrom, newCode } from './crypto.js';
 import {
@@ -51,7 +67,7 @@ import {
   waitingShares,
 } from './store.js';
 import { countThings, isText, labelOf, linksIn, newsOf, previewOf, textFile, textToSend } from './text.js';
-import { give, receive } from './transfer.js';
+import { answerTest, give, receive, testConnection } from './transfer.js';
 import { formatSize, fromBase64Url, listNames, wait } from './utils.js';
 
 const $ = (id) => document.getElementById(id);
@@ -151,8 +167,11 @@ function endSession() {
   outbox = [];
   shares = [];
   unstored = [];
-  for (const map of [inbox, giving, partLists, progressNodes]) map.clear();
+  for (const map of [inbox, giving, partLists, progressNodes, known, moving, notes, connectionNodes, answeredAt])
+    map.clear();
   for (const id of [
+    'connections',
+    'own-connection',
     'preparing',
     'sent',
     'arrivals',
@@ -260,6 +279,7 @@ async function start() {
   hub.addEventListener('peer:items', onItems);
   hub.addEventListener('peer:want', onWant);
   hub.addEventListener('peer:got', onGot);
+  hub.addEventListener('peer:test', onTest);
   const share = params.get('share');
   if (share === 'ready') sharing = params.get('batch');
   await loadShares();
@@ -386,6 +406,7 @@ function onStopped(code) {
   }[code];
   for (const controller of running.values()) controller.abort();
   stopPreparing();
+  stopTests();
   $('stopped-title').textContent = title;
   $('stopped-text').textContent = text;
   $('resume').textContent = button;
@@ -796,7 +817,7 @@ $('drop-shares').onclick = async () => {
 };
 
 /** A page that was opened before an update, and doesn't understand a list in parts. */
-const isOutdated = (peer) => (hub.device(peer)?.protocol ?? 1) < PROTOCOL;
+const isOutdated = (peer) => (hub.device(peer)?.protocol ?? 1) < LISTS_IN_PARTS;
 function sendItems(peer, ask = false) {
   const items = offersFor(outbox, peer, { isMoving: (item) => isGiving(item, peer) });
   const lists = splitOffers(items);
@@ -825,6 +846,7 @@ async function onWant({ detail: request }) {
   }
   const key = `${item.id}:${request.from}`;
   const turn = Symbol();
+  const run = { key, peer: request.from };
   giving.set(key, { have: 0, turn });
   const controller = new AbortController();
   uploads.add(controller);
@@ -850,9 +872,12 @@ async function onWant({ detail: request }) {
           progress(key, have, item.size);
         }
       },
-    });
+      onLook: (facts, seen) => looked(run, facts, seen),
+    }).finally(() => stopped(run));
+    recordSpeed(request.from, key);
   } catch (error) {
     console.info('Sending stopped:', error.code);
+    recordProblem(request.from, error);
   }
   uploads.delete(controller);
   if (giving.get(key)?.turn === turn) giving.delete(key);
@@ -1080,7 +1105,6 @@ function download(entry) {
 
 async function fetchEntry(entry, signal) {
   const PROBLEMS = {
-    blocked: "Couldn't reach the other device. See “Devices can't connect?” below.",
     lost: 'The connection kept dropping. What has arrived is kept.',
     full: 'Not enough free space on this device.',
     disk: "This browser couldn't save the file. Private windows don't allow it.",
@@ -1098,6 +1122,8 @@ async function fetchEntry(entry, signal) {
     const { file, text, isOpen, isUnread: _, ...saved } = entry;
     await db.put('inbox', saved);
     const before = entry.have;
+    const run = { key: entry.id, peer: entry.peer };
+    let isMoved = entry.item.size === 0; // it has nothing to move, but the other device says so
     try {
       await receive({
         hub,
@@ -1107,10 +1133,13 @@ async function fetchEntry(entry, signal) {
         storeAs: entry.storeAs,
         signal,
         onProgress: (have) => {
+          isMoved ||= have > before; // or it was here already, and nobody was asked
           entry.have = have;
           progress(entry.id, have, entry.item.size);
         },
-      });
+        onLook: (facts, seen) => looked(run, facts, seen),
+      }).finally(() => stopped(run)); // at once, not after a pause before the next try
+      if (isMoved) recordSpeed(entry.peer, entry.id);
       entry.state = 'saved';
       await db.put('inbox', { ...saved, state: 'saved', have: entry.have });
       hub.signal(entry.peer, { t: 'got', item: entry.item.id });
@@ -1118,6 +1147,7 @@ async function fetchEntry(entry, signal) {
       render();
       return save(entry);
     } catch (error) {
+      recordProblem(entry.peer, error);
       if (error.code === 'cancelled') return;
       if (error.code === 'unread') {
         entry.state = 'paused'; // it lists the file again when it can read it, and onItems continues
@@ -1133,7 +1163,8 @@ async function fetchEntry(entry, signal) {
       tries = entry.have > before ? 0 : tries + 1;
       if (tries >= (error.code === 'blocked' ? 2 : 3)) {
         entry.state = 'failed';
-        entry.problem = PROBLEMS[error.code];
+        entry.problem =
+          PROBLEMS[error.code] ?? `Couldn't reach the other device. ${problemText(error.stage, error.seen).join(' ')}`;
         if (error.code === 'blocked') $('trouble').open = true;
         return;
       }
@@ -1229,27 +1260,217 @@ function cancel(entry) {
   );
 }
 
+/* ---------- how the devices are connected ----------
+   Only in the memory of this page. It is never sent anywhere, and gone when the page closes or the user signs out. */
+const known = new Map(); // device -> { way, transport, delay, speed, seen, at, stage, isTest, isCancelled }
+const moving = new Set(); // { key, peer, way } of each transfer that is connected right now
+const wayOf = (key) => [...moving].findLast((run) => run.key === key)?.way;
+const isMovingWith = (peer) => [...moving].some((run) => run.peer === peer);
+const notes = new Map(); // device -> why it could not be tested: 'reload' or 'busy'. That is no result.
+/** Keep what is new about a device. Without a `stage` it worked. */
+function record(peer, facts, stage) {
+  if (ended || !hub.device(peer)) return;
+  notes.delete(peer);
+  known.set(peer, { ...known.get(peer), isTest: false, isCancelled: false, ...facts, stage, at: Date.now() });
+  renderConnections();
+}
+function recordProblem(peer, { code, stage, seen }) {
+  if (code === 'cancelled') record(peer, { isCancelled: true });
+  else record(peer, seen && { seen }, stage);
+}
+/** While something moves: what the browser says about the connection. Each `run` has to end with stopped(run). */
+function looked(run, facts, seen) {
+  const { key, peer } = run;
+  if (ended || !hub.device(peer)) return;
+  run.way = facts.way;
+  moving.add(run);
+  known.set(peer, { ...known.get(peer), ...facts, seen });
+  const node = progressNodes.get(key);
+  if (node?.last) progress(key, ...node.last); // the speed has to fall when nothing comes any more
+  renderConnections();
+}
+/** However it ended. Another transfer with the same device may still run. */
+function stopped(run) {
+  if (moving.delete(run)) renderConnections();
+}
+/** It went well. A small file is gone too fast to have a speed, so the one before stays. */
+function recordSpeed(peer, key) {
+  const speed = progressNodes.get(key)?.meter.speed;
+  record(peer, speed ? { speed } : {});
+}
+
+const tests = { peer: null, controller: null, endedAt: 0 };
+const answering = { controller: null };
+const answeredAt = new Map(); // device -> when it last had an answer
+async function runTest(peer) {
+  if (tests.peer) return;
+  if (Date.now() - tests.endedAt < TEST_PAUSE) return toast('Wait a few seconds between two tests.');
+  const name = nameOf(peer);
+  if ((hub.device(peer)?.protocol ?? 1) < ANSWERS_TESTS) {
+    notes.set(peer, 'reload');
+    renderConnections();
+    return toast(`Ferry needs a reload on ${name}`);
+  }
+  notes.delete(peer);
+  tests.peer = peer;
+  tests.controller = new AbortController();
+  renderConnections();
+  try {
+    record(peer, { ...(await testConnection({ hub, peer, signal: tests.controller.signal })), isTest: true });
+    if (!ended) toast(`The connection with ${name} works`);
+  } catch (error) {
+    if (error.stage === 'busy') {
+      notes.set(peer, 'busy');
+      toast(`${name} has just done a test. Wait a few seconds, then try again.`);
+    } else if (error.code !== 'cancelled') {
+      record(peer, { ...(error.seen && { seen: error.seen }), isTest: true }, error.stage);
+      if (!ended) toast(`The test with ${name} failed. ${problemText(error.stage, error.seen)[1]}`);
+    }
+  }
+  tests.peer = tests.controller = null;
+  tests.endedAt = Date.now();
+  if (!ended) renderConnections();
+}
+/** Another device wants to test. Only a known one, one at a time, and not again and again. */
+async function onTest({ detail: request }) {
+  const { from: peer, sid } = request;
+  if (ended || !hub.device(peer) || typeof sid !== 'string') return;
+  if (answering.controller || Date.now() - (answeredAt.get(peer) ?? 0) < TEST_ANSWER_PAUSE)
+    return hub.signal(peer, { t: 'no', sid, reason: 'busy' });
+  const controller = new AbortController();
+  answering.controller = controller;
+  try {
+    record(peer, { ...(await answerTest({ hub, request, signal: controller.signal })), isTest: true });
+  } catch (error) {
+    if (error.code !== 'cancelled') record(peer, { seen: error.seen, isTest: true }, error.stage);
+  }
+  answering.controller = null;
+  if (!ended) answeredAt.set(peer, Date.now());
+}
+function stopTests() {
+  tests.controller?.abort();
+  answering.controller?.abort();
+}
+
+const connectionNodes = new Map();
+/** Changes only the words that are different, so the focus and the place on the page stay. */
+function renderConnections() {
+  if (ended || !hub) return;
+  setText(
+    $('own-connection'),
+    hub.online ? "This device is connected to Ferry's server." : "This device is not connected to Ferry's server.",
+  );
+  const others = hub.others;
+  for (const [id, { row }] of connectionNodes)
+    if (!others.some((d) => d.id === id)) {
+      row.remove();
+      connectionNodes.delete(id);
+      known.delete(id);
+      notes.delete(id);
+    }
+  for (const device of others) {
+    if (!connectionNodes.has(device.id)) connectionNodes.set(device.id, connectionRow(device.id));
+    const node = connectionNodes.get(device.id);
+    if (!node.row.isConnected) $('connections').append(node.row);
+    const facts = known.get(device.id);
+    const isTesting = tests.peer === device.id;
+    setText(node.name, device.name);
+    setText(
+      node.state,
+      `Ferry is ${device.online ? 'open' : 'not open'} there${facts ? '' : '. No connection yet since this page was opened.'}`,
+    );
+    node.button.hidden = !device.online;
+    setText(node.button, isTesting ? 'Testing…' : 'Test connection');
+    node.button.setAttribute(
+      'aria-label',
+      isTesting ? `Testing the connection with ${device.name}` : `Test connection with ${device.name}`,
+    );
+    // Not `disabled`: that would take the focus away.
+    node.button.setAttribute('aria-disabled', !!tests.peer);
+    node.list.hidden = !facts;
+    if ((device.protocol ?? 1) >= ANSWERS_TESTS && notes.get(device.id) === 'reload') notes.delete(device.id);
+    const isMoving = isMovingWith(device.id);
+    const stage = notes.get(device.id) ?? (isMoving ? undefined : facts?.stage);
+    node.problem.hidden = !stage;
+    node.problem.classList.toggle('problem', !notes.has(device.id));
+    setText(node.problem, stage ? problemText(stage, facts?.seen).join(' ') : '');
+    if (!facts) continue;
+    const time = facts.at && new Date(facts.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const what = facts.isTest ? 'test' : 'transfer';
+    setText(node.way, wayText(facts.way));
+    setText(node.transport, facts.transport ?? 'Not known');
+    setText(node.delay, delayText(facts.delay));
+    setText(node.speed, speedText(facts.speed));
+    const how = facts.isCancelled ? 'was cancelled' : facts.stage ? 'failed' : 'worked';
+    setText(node.result, isMoving ? 'Moving now' : time ? `The ${what} at ${time} ${how}` : 'None yet');
+  }
+}
+function connectionRow(id) {
+  const [name, state, problem] = [
+    h('p', { class: 'name' }),
+    h('p', { class: 'detail' }),
+    h('p', { class: 'detail note' }),
+  ];
+  const button = h('button', { type: 'button', class: 'plain', onclick: () => runTest(id) });
+  const [way, transport, delay, speed, result] = Array.from({ length: 5 }, () => h('dd'));
+  const list = h(
+    'dl',
+    {},
+    ...[
+      ['Last connection', way],
+      ['Transport', transport],
+      ['Delay', delay],
+      ['Speed', speed],
+      ['Last result', result],
+    ].flatMap(([label, value]) => [h('dt', {}, label), value]),
+  );
+  const row = h('li', {}, h('div', {}, name, state), button, list, problem);
+  return { row, name, state, problem, button, list, way, transport, delay, speed, result };
+}
+$('copy-details').onclick = async () => {
+  if (!hub || ended) return;
+  const devices = hub.others.map(({ id, kind, online, protocol }) => {
+    const facts = known.get(id);
+    return {
+      kind,
+      isOpen: online,
+      protocol,
+      isMoving: isMovingWith(id),
+      known: facts && { ...facts, ago: Date.now() - facts.at },
+    };
+  });
+  const browser = browserOf(navigator.userAgent);
+  try {
+    await navigator.clipboard.writeText(reportText({ version: VERSION, browser, isOnline: hub.online, devices }));
+    toast('Copied');
+  } catch {
+    toast("This browser didn't allow copying.");
+  }
+};
+
 /* ---------- drawing ---------- */
 const progressNodes = new Map();
+const setText = (node, text) => {
+  if (node.textContent !== text) node.textContent = text;
+};
 function progress(key, have, size) {
   const node = progressNodes.get(key);
   if (!node) return;
+  node.last = [have, size];
   const part = size ? have / size : 0;
   node.line.style.width = `${part * 100}%`;
   node.boat.style.left = `calc((100% - 30px) * ${part})`;
   node.route.setAttribute('aria-valuenow', Math.round(part * 100));
-  node.text.textContent = `${formatSize(have)} of ${formatSize(size)}${node.speed(have)}`;
-}
-/** Average over the last few seconds, so the number is readable. */
-function speedometer() {
-  const seen = [];
-  return (have) => {
-    const now = performance.now();
-    seen.push([now, have]);
-    while (seen.length > 2 && now - seen[0][0] > 4000) seen.shift();
-    const [t, b] = seen[0];
-    return now - t > 700 ? `, ${formatSize(Math.max(0, (have - b) / ((now - t) / 1000)))}/s` : '';
-  };
+  node.text.textContent = `${formatSize(have)} of ${formatSize(size)}`;
+  const { speed, left } = node.meter.read(have, size);
+  const { meter } = node;
+  if (speed !== null) meter.speed = speed;
+  // This runs for every piece that arrives. Nobody can read a number that changes so often.
+  if (!(performance.now() - meter.shownAt < LOOK_EVERY * 0.9)) {
+    meter.text = transferText({ way: wayOf(key), speed, left });
+    meter.shownAt = performance.now();
+  }
+  setText(node.pace, meter.text);
 }
 function crossing(key, from, to, have, size, text) {
   const line = h('i'),
@@ -1266,10 +1487,12 @@ function crossing(key, from, to, have, size, text) {
     line,
     boat,
   );
-  const speed = progressNodes.get(key)?.speed ?? speedometer();
-  fresh.set(key, { line, boat, route, text, speed });
+  // Not a live region: it changes all the time. The bar has the progress for screen readers.
+  const pace = h('span', { class: 'way' });
+  const meter = progressNodes.get(key)?.meter ?? { read: speedometer(), speed: null };
+  fresh.set(key, { line, boat, route, text, pace, meter });
   queueMicrotask(() => progress(key, have, size));
-  return h('div', { class: 'crossing' }, h('span', {}, from), route, h('span', {}, to));
+  return h('div', { class: 'crossing' }, h('span', {}, from), route, h('span', {}, to), pace);
 }
 let fresh = new Map();
 
@@ -1448,6 +1671,7 @@ function render() {
   for (const [k, v] of fresh) progressNodes.set(k, v);
   renderShares();
   renderDevices();
+  renderConnections();
   renderTips();
   keepAwake(pending.length > 0 || running.size > 0 || isBusy);
 }
