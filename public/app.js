@@ -22,6 +22,7 @@ import {
   PUSH_LOCK,
   PUSH_LOCK_TIMEOUT,
   REOPEN_AFTER,
+  SETTLE_TIMEOUT,
   SWEEP_EVERY,
   TEST_ANSWER_PAUSE,
   TEST_PAUSE,
@@ -437,7 +438,7 @@ async function startAgain() {
   if (ended) return;
   await deviceDb.remove('kv', 'pendingCode');
   hub.send({ type: 'reset' });
-  if (!$('view-app').hidden) setTimeout(() => location.reload(), 800);
+  if (!$('view-app').hidden) setTimeout(reloadPage, 800);
 }
 $('reset').onclick = $('replace').onclick = startAgain;
 
@@ -549,6 +550,7 @@ async function clearLeftovers() {
       }).catch(() => {});
 }
 async function forget(entry) {
+  entry.isForgotten = true;
   inbox.delete(entry.id);
   await db.remove('inbox', entry.id);
   if (entry.storeAs) await removeFile(folder, entry.storeAs);
@@ -1091,17 +1093,18 @@ const confirmArrival = ({ peer, item, isChecked }) =>
 
 // One download at a time gives each the full speed of the connection. Texts don't wait behind a large file.
 const lines = { file: Promise.resolve(), text: Promise.resolve() };
-function download(entry) {
+function download(entry, isAsked = false) {
   if (running.has(entry.id)) return;
   const controller = new AbortController();
   running.set(entry.id, controller);
   entry.state = 'queued';
   entry.problem = null;
   entry.storeAs ??= crypto.randomUUID();
+  const isReady = isAsked ? startAfresh(entry) : true; // at once, also when others are before it in the line
   render();
   const lane = isText(entry.item) ? 'text' : 'file';
   lines[lane] = lines[lane]
-    .then(() => fetchEntry(entry, controller.signal))
+    .then(async () => (await isReady) && fetchEntry(entry, controller.signal))
     .catch((e) => console.warn(e))
     .finally(() => {
       running.delete(entry.id);
@@ -1109,27 +1112,67 @@ function download(entry) {
     });
 }
 
-/** Someone asks for it once more, so it may also be wrong once more. */
-async function tryAgain(entry) {
-  if (running.has(entry.id)) return;
-  Object.assign(entry, { isSecondTry: false, problem: null });
-  await keepEntry(entry, 'paused'); // if the other device isn't there now, it still counts after a reload
-  if (inbox.get(entry.id) === entry) download(entry);
+const PROBLEMS = {
+  lost: 'The connection kept dropping. What has arrived is kept.',
+  full: 'Not enough free space on this device.',
+  disk: "This browser couldn't save the file. Private windows don't allow it.",
+  changed: 'The file was changed or moved on the other device. Send it again.',
+  gone: 'The other device no longer offers this file.',
+  different: 'What arrived was not identical to the original, twice. Nothing was saved. You can try again.',
+  differentOnce:
+    "What arrived was not identical to the original, and this browser couldn't store that. Nothing was saved. You can try again.",
+  unstored: "This browser couldn't store what Ferry has to remember about this download, so it did not start.",
+};
+/** Store what is known about it, with these `changes`. Gives whether that worked: storage can be full or broken. */
+async function keepEntry(entry, changes) {
+  const { file, text, isOpen, isUnread: _, isWrong, isForgotten, ...record } = entry;
+  const own = db;
+  for (let tries = 0; tries < 2 && !entry.isForgotten; tries++) {
+    try {
+      await own.put('inbox', { ...record, ...changes });
+      return true;
+    } catch (error) {
+      console.info('Not stored:', error);
+    }
+  }
+  return false;
 }
-/** Its record, without what belongs to this page only. */
-const recordOf = ({ file, text, isOpen, isUnread: _, ...record }) => record;
-const keepEntry = (entry, state) =>
-  db.put('inbox', { ...recordOf(entry), state }).catch((error) => console.info('Not stored:', error));
+/* A copy that is not identical goes only after the record says so. If that can't be stored, the copy stays: the record
+   still names it, so after a reload it is only compared again, and not one byte of it moves again. */
+const settling = new Set(); // what must not stop halfway
+function dropWrongCopy(entry, state, isSecondTry) {
+  const own = folder;
+  const wrong = entry.storeAs;
+  const step = (async () => {
+    const next = { have: 0, storeAs: crypto.randomUUID(), isSecondTry };
+    const problem = state === 'failed' ? PROBLEMS.different : null;
+    entry.isWrong = !(await keepEntry(entry, { ...next, state, problem }));
+    if (entry.isWrong) return false;
+    Object.assign(entry, next);
+    await removeFile(own, wrong);
+    return true;
+  })();
+  settling.add(step);
+  return step.finally(() => settling.delete(step));
+}
+async function reloadPage() {
+  await Promise.race([Promise.allSettled(settling), wait(SETTLE_TIMEOUT)]);
+  location.reload();
+}
+
+const tryAgain = (entry) => download(entry, true);
+/** Someone asks for it once more, so it may also be wrong once more. It is stored as paused: if the other device isn't
+    there now, it still counts after a reload. */
+async function startAfresh(entry) {
+  const isStored = entry.isWrong
+    ? await dropWrongCopy(entry, 'paused', false)
+    : await keepEntry(entry, { state: 'paused', isSecondTry: false });
+  if (isStored) entry.isSecondTry = false;
+  else Object.assign(entry, { state: 'failed', problem: PROBLEMS.unstored });
+  return isStored;
+}
 
 async function fetchEntry(entry, signal) {
-  const PROBLEMS = {
-    lost: 'The connection kept dropping. What has arrived is kept.',
-    full: 'Not enough free space on this device.',
-    disk: "This browser couldn't save the file. Private windows don't allow it.",
-    changed: 'The file was changed or moved on the other device. Send it again.',
-    gone: 'The other device no longer offers this file.',
-    different: 'What arrived was not identical to the original, twice. Nothing was saved. You can try again.',
-  };
   let tries = 0;
   while (!signal.aborted) {
     if (!hub.device(entry.peer)?.online) {
@@ -1138,8 +1181,10 @@ async function fetchEntry(entry, signal) {
     } // onItems resumes it
     entry.state = 'moving';
     render();
-    const saved = recordOf(entry);
-    await db.put('inbox', saved);
+    if (!(await keepEntry(entry))) {
+      Object.assign(entry, { state: 'failed', problem: PROBLEMS.unstored });
+      return;
+    }
     const before = entry.have;
     const run = startRun(entry.id, entry.peer);
     let isMoved = entry.item.size === 0; // it has nothing to move, but the other device says so
@@ -1160,9 +1205,11 @@ async function fetchEntry(entry, signal) {
         onCheck: () => startChecking(run, entry.item.size),
       }).finally(() => stopped(run)); // at once, not after a pause before the next try
       if (isMoved || isChecked) recordSpeed(entry.peer, entry.id);
-      entry.state = 'saved';
-      entry.isChecked = isChecked;
-      await db.put('inbox', { ...saved, state: 'saved', have: entry.have, isChecked });
+      if (!(await keepEntry(entry, { state: 'saved', isChecked }))) {
+        Object.assign(entry, { state: 'failed', problem: PROBLEMS.disk }); // all of it is here, for the next try
+        return;
+      }
+      Object.assign(entry, { state: 'saved', isChecked });
       confirmArrival(entry);
       if (isText(entry.item)) return readText(entry);
       render();
@@ -1176,16 +1223,16 @@ async function fetchEntry(entry, signal) {
         return;
       }
       if (error.code === 'different') {
-        if (signal.aborted) return;
-        // Once more from the start, by itself. All of this is stored before the wrong copy goes, so that a lost
-        // connection or a reload at any moment doesn't make it go on for ever.
+        if (entry.isForgotten) return;
+        // Once more from the start, by itself. That is stored first, so that a lost connection or a reload at any
+        // moment doesn't make it go on for ever. It also has to be finished when the user signs out meanwhile.
         const isLast = entry.isSecondTry;
-        const wrong = entry.storeAs;
-        Object.assign(entry, { isSecondTry: true, have: 0, storeAs: crypto.randomUUID() });
-        if (isLast) Object.assign(entry, { state: 'failed', problem: PROBLEMS.different });
-        await keepEntry(entry, entry.state);
-        await removeFile(folder, wrong);
-        if (isLast) return;
+        const isStored = await dropWrongCopy(entry, isLast ? 'failed' : 'moving', true);
+        if (isLast || !isStored) {
+          Object.assign(entry, { state: 'failed', problem: isLast ? PROBLEMS.different : PROBLEMS.differentOnce });
+          return;
+        }
+        if (ended || signal.aborted) return;
         toast(`${isText(entry.item) ? 'A text' : entry.item.name} did not arrive as it was. Ferry gets it once more.`);
         continue;
       }
@@ -1304,7 +1351,11 @@ const moving = new Set(); // { key, peer, way } of each transfer that is connect
 const runs = new Map(); // key -> the newest { key, peer, way, isChecking, isReplaced }
 function startRun(key, peer) {
   const run = { key, peer };
-  if (runs.has(key)) runs.get(key).isReplaced = true;
+  const old = runs.get(key);
+  if (old) {
+    old.isReplaced = true;
+    if (moving.delete(old)) renderConnections();
+  }
   runs.set(key, run);
   return run;
 }
@@ -1922,7 +1973,7 @@ $('logout').onclick = async () => {
   await deviceDb.removeIf('kv', 'account', account.id);
   if (ended) return;
   pages.postMessage(null);
-  location.reload();
+  reloadPage();
 };
 
 /* ---------- notifications and install ---------- */

@@ -251,6 +251,7 @@ sequenceDiagram
 | "The connection ended early" | Someone cancelled it, or a device went to sleep or changed networks. Keep Ferry open and the screen on, then try again. A file continues where it stopped. |
 | "The connection was made, but then nothing came through" | The same. If it happens again, move closer to the Wi-Fi or use a hotspot. |
 | "What arrived was not identical to the original, twice" | Nothing was saved. Try again. If it happens again, add the file again on the other device, and check that no program is changing it. |
+| "This browser couldn't store…" | Free some space on this device, then press **Try again**. Ferry starts no download that it can't keep a record of, so that it never fetches a file again and again. |
 | "Not checked, the other device has an older Ferry" | The file arrived, but the page on the other device is from before version 1.6. Reload it there. |
 | "Ferry is not open there any more" | Open Ferry on the other device. |
 | "Ferry needs a reload there" | The page on the other device is from before version 1.5. Reload it. |

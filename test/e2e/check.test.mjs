@@ -4,11 +4,11 @@ import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { BLOCK } from '../../public/constants.js';
+import { ACCOUNT_CHANNEL, BLOCK } from '../../public/constants.js';
 import { PHONE, pairingCode, ready, signIn, signOut, startBrowsers } from '../helpers/browser.mjs';
 import { startServer } from '../helpers/server.mjs';
 
-const TESTS = 18;
+const TESTS = 23;
 const DISK = readFileSync(new URL('../../public/disk.js', import.meta.url), 'utf8');
 let server;
 let browsers;
@@ -27,6 +27,27 @@ before(async () => {
   await phone.context.route('**/disk.js', (route) =>
     route.fulfill({ contentType: 'text/javascript', body: inWorker + DISK }),
   );
+  await phone.context.addInitScript(() => {
+    // Storage that fails, or takes long, for the records of files with something in them. Also after a reload.
+    const { put } = IDBObjectStore.prototype;
+    IDBObjectStore.prototype.put = function (value, ...key) {
+      const request = put.call(this, value, ...key);
+      const { on, slow } = JSON.parse(localStorage.breaks ?? '{}');
+      if (
+        this.name !== 'inbox' ||
+        !on ||
+        (on !== 'all' && value.state !== on && !(on === 'second' && value.isSecondTry))
+      )
+        return request;
+      if (!slow) this.transaction.abort();
+      const until = Date.now() + slow;
+      const goOn = () => {
+        if (Date.now() < until) this.get('nothing').onsuccess = goOn;
+      };
+      if (slow) goOn();
+      return request;
+    };
+  });
   await laptop.context.addInitScript(() => {
     // What really goes over the connection: bytes of files, without the messages in between.
     globalThis.bytes = 0;
@@ -462,9 +483,198 @@ test('messages that come after the comparison change nothing and cause no error'
   passed++;
 });
 
-test('an older transfer of the same file that is still ending does not change what the new one shows', async () => {
-  const data = await offer('Again.bin', 50_000);
-  await L.evaluate(() => {
+/** Storing a record fails, or takes `slow` ms: 'failed', 'saved', 'second' (its second try) or 'all'. */
+const breaks = (on, slow = 0) =>
+  P.evaluate(
+    (what) => {
+      localStorage.breaks = JSON.stringify(what);
+    },
+    { on, slow },
+  );
+/** No byte of a file moves, also not a little later. */
+async function movesNothing(action) {
+  const earlier = await moved();
+  await action();
+  await P.waitForTimeout(700);
+  assert.equal(await moved(), earlier);
+}
+const twice = (name) =>
+  arrival(name).locator('.problem', { hasText: 'not identical to the original, twice' }).waitFor();
+const unstored = (name) => arrival(name).locator('.problem', { hasText: "couldn't store what Ferry has to" }).waitFor();
+const tryAgain = (name) => arrival(name).getByRole('button', { name: 'Try again' }).click();
+
+test('a second wrong copy that can not be noted is kept, and only compared after a reload', async () => {
+  const name = 'Not noted.bin';
+  const data = await offer(name, 5000);
+  let downloads = 0;
+  const count = () => downloads++;
+  P.on('download', count);
+  await countAnswers();
+  await wrongPrint(true);
+  await breaks('failed');
+  const earlier = await moved();
+  await start(name);
+  await twice(name);
+  assert.equal((await moved()) - earlier, 2 * data.length);
+  for (const broken of ['failed', 'failed', 'all']) {
+    await breaks(broken);
+    await movesNothing(async () => {
+      await meetAgain();
+      await (broken === 'all' ? unstored : twice)(name);
+    });
+    assert.deepEqual(await stored(), [data.length], 'the copy is what tells that it was wrong');
+  }
+  // Nothing starts without a record, also when someone asks.
+  await movesNothing(async () => {
+    await tryAgain(name);
+    await unstored(name);
+  });
+  await breaks(null);
+  await movesNothing(async () => {
+    await meetAgain();
+    await twice(name);
+  });
+  assert.deepEqual(await stored(), []);
+  const before = await answers();
+  await meetAgain();
+  await twice(name);
+  assert.equal(await answers(), before, 'now it is stored');
+
+  // Try again in the page that could not store it: two whole tries, and the kept copy goes.
+  await breaks('failed');
+  await tryAgain(name);
+  await arrival(name).locator('.problem').waitFor({ state: 'detached' });
+  await twice(name);
+  assert.deepEqual(await stored(), [data.length]);
+  await breaks(null);
+  const then = await moved();
+  await tryAgain(name);
+  await arrival(name).locator('.problem').waitFor({ state: 'detached' });
+  await twice(name);
+  assert.equal((await moved()) - then, 2 * data.length);
+  assert.deepEqual(await stored(), []);
+  assert.equal(downloads, 0);
+  P.off('download', count);
+  await wrongPrint(false);
+  await removeAll();
+  passed++;
+});
+
+test('a first wrong copy that can not be noted starts no second try before it is', async () => {
+  const name = 'First not noted.bin';
+  const data = await offer(name, 5000);
+  await wrongPrint(true);
+  await breaks('second');
+  const earlier = await moved();
+  const once = arrival(name).locator('.problem', { hasText: "couldn't store that" });
+  await start(name);
+  await once.waitFor();
+  assert.equal((await moved()) - earlier, data.length);
+  assert.deepEqual(await stored(), [data.length]);
+  await movesNothing(async () => {
+    await meetAgain();
+    await once.waitFor();
+  });
+  await breaks(null);
+  await meetAgain();
+  await twice(name);
+  assert.equal((await moved()) - earlier, 2 * data.length);
+  assert.deepEqual(await stored(), []);
+  // The same, and then Try again with a sender that is right.
+  await breaks('second');
+  await tryAgain(name);
+  await once.waitFor();
+  await breaks(null);
+  await wrongPrint(false);
+  const then = await moved();
+  const [download] = await Promise.all([P.waitForEvent('download'), tryAgain(name)]);
+  assert.equal(await contentOf(download), sha(data));
+  assert.equal((await moved()) - then, data.length);
+  await arrived(name);
+  assert.deepEqual(await stored(), [data.length]);
+  await removeAll();
+  passed++;
+});
+
+test('a download that can not be stored says so, and moves no byte twice', async () => {
+  const name = 'No record.bin';
+  const data = await offer(name, 5000);
+  await breaks('all');
+  await movesNothing(async () => {
+    await start(name);
+    await unstored(name);
+  });
+  // Everything arrives and is right, but that can't be stored.
+  await breaks('saved');
+  await tryAgain(name);
+  await arrival(name).locator('.problem', { hasText: "couldn't save the file" }).waitFor();
+  await breaks(null);
+  await movesNothing(async () => {
+    const [download] = await Promise.all([P.waitForEvent('download'), tryAgain(name)]);
+    assert.equal(await contentOf(download), sha(data));
+  });
+  await arrived(name);
+  await removeAll();
+  passed++;
+});
+
+test('signing out while a wrong copy is being noted finishes that first, but never waits for ever', async () => {
+  await countAnswers();
+  await wrongPrint(true);
+  /** Signed in again, with what the phone had. */
+  const back = async () => {
+    await P.goto(server.base);
+    await signIn(P);
+    await ready(P);
+    await P.locator('#status', { hasText: 'connected' }).waitFor();
+  };
+  for (const [name, slow, isOther] of [
+    ['Slow.bin', 1500],
+    ['Other tab.bin', 1500, true],
+    ['Endless.bin', 1e9],
+  ]) {
+    await offer(name, 5000);
+    await breaks('failed', slow);
+    const earlier = await answers();
+    await start(name);
+    await L.locator('#connections .problem', { hasText: 'not identical' }).waitFor({ state: 'attached' });
+    await L.waitForFunction((n) => globalThis.answers === n, earlier + 2);
+    await L.locator('#sent .way').waitFor({ state: 'detached' });
+    if (isOther) {
+      const other = await P.context().newPage();
+      await other.goto(`${server.base}/manifest.webmanifest`);
+      await other.evaluate(async (channel) => {
+        const { deviceDb } = await import('/store.js');
+        const id = await deviceDb.get('kv', 'account');
+        await fetch(`/auth/logout?account=${id}`, { method: 'POST' });
+        await deviceDb.remove('kv', 'account');
+        new BroadcastChannel(channel).postMessage(null);
+      }, ACCOUNT_CHANNEL);
+      await P.locator('#view-stopped').waitFor();
+      await other.close();
+      await P.waitForTimeout(2000);
+    } else {
+      const at = Date.now();
+      await signOut(P);
+      assert.ok(Date.now() - at < 8000, 'signing out does not hang');
+    }
+    await breaks(null);
+    await movesNothing(async () => {
+      await back();
+      await twice(name);
+    });
+    assert.deepEqual(await stored(), []);
+    if (slow < 1e9) assert.equal(await answers(), earlier + 2, 'nothing is compared again');
+    await removeAllFailed();
+  }
+  await wrongPrint(false);
+  assert.deepEqual(browsers.problems, []);
+  passed++;
+});
+
+/** The laptop's fingerprints wait: of a 'block', or the one at the 'end'. */
+const holdPrints = () =>
+  L.evaluate(() => {
     const { digest } = SubtleCrypto.prototype;
     globalThis.held = [];
     SubtleCrypto.prototype.digest = async function (name, bytes) {
@@ -478,6 +688,49 @@ test('an older transfer of the same file that is still ending does not change wh
     };
     globalThis.holds = ['end'];
   });
+
+test('a device is no longer said to be moving when only a replaced transfer is still ending', async () => {
+  const data = await offer('Replaced.bin', 50_000);
+  await holdPrints();
+  await details(L);
+  const result = L.locator('#connections dd').last();
+  await start('Replaced.bin');
+  await checking('Replaced.bin');
+  await L.waitForTimeout(1200);
+  assert.equal(await result.textContent(), 'Moving now');
+  await arrival('Replaced.bin')
+    .getByRole('button', { name: /^Cancel/ })
+    .click();
+  await L.evaluate(() => {
+    globalThis.holds = [];
+  });
+  const [download] = await Promise.all([P.waitForEvent('download'), start('Replaced.bin')]);
+  assert.equal(await contentOf(download), sha(data));
+  await arrived('Replaced.bin');
+  await L.waitForTimeout(1200);
+  assert.match(await result.textContent(), /worked$/);
+  // Another file to the same device still counts, also when the old one ends.
+  await L.evaluate(() => {
+    globalThis.holds = ['end'];
+  });
+  await offer('Another.bin', 50_000);
+  await start('Another.bin');
+  await checking('Another.bin');
+  await L.waitForTimeout(1200);
+  await L.evaluate(() => globalThis.held[0]());
+  await L.waitForTimeout(300);
+  assert.equal(await result.textContent(), 'Moving now');
+  await Promise.all([P.waitForEvent('download'), L.evaluate(() => globalThis.held[1]())]);
+  await arrived('Another.bin');
+  assert.match(await result.textContent(), /worked$/);
+  await removeAll();
+  await openAgain(L);
+  passed++;
+});
+
+test('an older transfer of the same file that is still ending does not change what the new one shows', async () => {
+  const data = await offer('Again.bin', 50_000);
+  await holdPrints();
   const hold = (...what) =>
     L.evaluate((what) => {
       globalThis.holds = what;
