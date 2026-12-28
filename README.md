@@ -253,6 +253,7 @@ sequenceDiagram
 | "What arrived was not identical to the original, twice" | Nothing was saved. Try again. If it happens again, add the file again on the other device, and check that no program is changing it. |
 | "This browser couldn't store…" | Free some space on this device, then press **Try again**. Ferry starts no download that it can't keep a record of, so that it never fetches a file again and again. |
 | "Not checked, the other device has an older Ferry" | The file arrived, but the page on the other device is from before version 1.6. Reload it there. |
+| "… has an older Ferry now, which can't check this file" | The download began with a check, so Ferry doesn't finish it without one. Reload Ferry on the other device. Or cancel, and download the file again without a check. |
 | "Ferry is not open there any more" | Open Ferry on the other device. |
 | "Ferry needs a reload there" | The page on the other device is from before version 1.5. Reload it. |
 | "The other device has just done a test" | Wait a few seconds. |
@@ -368,7 +369,7 @@ To sign in on localhost you need a second GitHub OAuth app with the callback `ht
 npx playwright install chromium   # once
 npm test                          # everything
 npm run test:unit                 # unit and server tests, a few seconds
-npm run test:e2e                  # browser tests, about two minutes
+npm run test:e2e                  # browser tests, about eight minutes
 ```
 
 | Folder | What it covers |

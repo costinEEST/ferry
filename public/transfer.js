@@ -12,7 +12,6 @@ import { readStats, sightings } from './connection.js';
 import {
   BLOCK,
   BUSY_EVERY,
-  CHECKS_FILES,
   CHUNK,
   CONNECT_TIMEOUT,
   DAY,
@@ -196,10 +195,9 @@ const say = (channel, message) => {
   if (channel.readyState === 'open') channel.send(JSON.stringify(message));
 };
 
-/** Fetch one file into private storage. Resolves when every byte is on disk, with whether it was compared with the
-    original. If it was and is not identical, this fails with 'different'. */
-export async function receive({ hub, peer, item, folder, storeAs, signal, onProgress, onLook, onCheck }) {
-  const isChecked = (hub.device(peer)?.protocol ?? 1) >= CHECKS_FILES;
+/** Fetch one file into private storage. Resolves when every byte is on disk. With `isChecked` it was also compared with
+    the original by then: if it is not identical, this fails with 'different'. */
+export async function receive({ hub, peer, item, folder, storeAs, isChecked, signal, onProgress, onLook, onCheck }) {
   const sid = crypto.randomUUID();
   const disk = new Worker('/disk.js', { type: 'module' });
   let link,
@@ -290,7 +288,7 @@ export async function receive({ hub, peer, item, folder, storeAs, signal, onProg
             if (typeof data === 'string') {
               const m = read(data);
               if (m.error) link.fail(m.error);
-              if (m.end && item.size === 0) resolve();
+              if (m.end && item.size === 0 && !isChecked) resolve();
               if (m.busy) say(channel, { here: true });
               if ('print' in m && theirs === undefined) {
                 theirs = typeof m.print === 'string' ? m.print : ''; // only the right one is the same as ours
@@ -319,7 +317,6 @@ export async function receive({ hub, peer, item, folder, storeAs, signal, onProg
       }),
     );
     if (!isSame) throw new TransferError('different');
-    return { isChecked };
   } catch (error) {
     link?.close(); // before waiting for the disk
     // Keep what we have, so the next attempt continues from there.

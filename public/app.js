@@ -11,6 +11,7 @@ import {
 import {
   ACCOUNT_CHANNEL,
   ANSWERS_TESTS,
+  CHECKS_FILES,
   CLOSE,
   LISTS_IN_PARTS,
   LOOK_EVERY,
@@ -157,7 +158,7 @@ pages.onmessage = ({ data }) => {
   if (account && heard !== account.id) endSession();
 };
 
-function endSession() {
+function endSession(reason = CLOSE.accountChanged) {
   if (ended) return;
   ended = true;
   hub?.end();
@@ -190,7 +191,7 @@ function endSession() {
   $('qr').removeAttribute('src');
   $('code-panel').hidden = true;
   keepAwake(false);
-  onStopped(CLOSE.accountChanged);
+  onStopped(reason);
 }
 
 /** Ask the server who is signed in, for changes no other page told us about. No answer changes nothing. */
@@ -404,6 +405,7 @@ function onStopped(code) {
       `This page was opened for ${account.login}, who is no longer signed in here. Reload to continue.`,
       'Reload',
     ],
+    signingOut: ['Signing out…', 'This takes a moment.', 'Reload'],
   }[code];
   for (const controller of running.values()) controller.abort();
   stopPreparing();
@@ -450,7 +452,8 @@ async function loadSaved() {
     else db.remove('outbox', item.id);
   }
   outbox.sort(inOutboxOrder); // newest first, as before the page closed
-  for (const entry of await db.all('inbox')) {
+  for (const { partAs, ...entry } of await db.all('inbox')) {
+    entry.storeAs ??= partAs;
     if (!isFresh(entry)) {
       forget(entry);
       continue;
@@ -531,7 +534,7 @@ async function tryNow() {
 async function isNeeded(storeAs) {
   const records = [...(await waitingShares()), ...(await db.all('outbox')), ...(await db.all('inbox'))];
   const kept = [...records, ...inbox.values(), ...outbox, ...unstored];
-  return kept.some((thing) => thing.storeAs === storeAs);
+  return kept.some((thing) => thing.storeAs === storeAs || thing.partAs === storeAs);
 }
 /** Delete the files that nothing refers to any more. A page that is just closing can still hold an archive it was
     making, so wait for its lock first, and only then look whether the archive was finished after all. */
@@ -1093,8 +1096,8 @@ const confirmArrival = ({ peer, item, isChecked }) =>
 
 // One download at a time gives each the full speed of the connection. Texts don't wait behind a large file.
 const lines = { file: Promise.resolve(), text: Promise.resolve() };
-function download(entry, isAsked = false) {
-  if (running.has(entry.id)) return;
+function download(entry, { isAsked = false } = {}) {
+  if (running.has(entry.id) || entry.isForgotten) return;
   const controller = new AbortController();
   running.set(entry.id, controller);
   entry.state = 'queued';
@@ -1123,13 +1126,20 @@ const PROBLEMS = {
     "What arrived was not identical to the original, and this browser couldn't store that. Nothing was saved. You can try again.",
   unstored: "This browser couldn't store what Ferry has to remember about this download, so it did not start.",
 };
-/** Store what is known about it, with these `changes`. Gives whether that worked: storage can be full or broken. */
+/** Store what is known about it, with these `changes`. Gives whether that worked: storage can be full or broken.
+    A copy that still has to be compared is called `partAs` there. Version 1.5 doesn't compare, and would
+    take it for a good one. This way it begins again, and removes that copy. */
 async function keepEntry(entry, changes) {
-  const { file, text, isOpen, isUnread: _, isWrong, isForgotten, ...record } = entry;
+  const { file, text, isOpen, isUnread: _, isWrong, isForgotten, ...rest } = entry;
   const own = db;
+  const record = { ...rest, ...changes };
+  if (record.mustCheck && record.state !== 'saved') {
+    record.partAs = record.storeAs;
+    delete record.storeAs;
+  }
   for (let tries = 0; tries < 2 && !entry.isForgotten; tries++) {
     try {
-      await own.put('inbox', { ...record, ...changes });
+      await own.put('inbox', record);
       return true;
     } catch (error) {
       console.info('Not stored:', error);
@@ -1137,38 +1147,52 @@ async function keepEntry(entry, changes) {
   }
   return false;
 }
+const settling = new Set(); // what must not stop halfway
+function settle(step) {
+  settling.add(step);
+  return step.finally(() => settling.delete(step));
+}
 /* A copy that is not identical goes only after the record says so. If that can't be stored, the copy stays: the record
    still names it, so after a reload it is only compared again, and not one byte of it moves again. */
-const settling = new Set(); // what must not stop halfway
-function dropWrongCopy(entry, state, isSecondTry) {
+async function dropWrongCopy(entry, state, changes) {
   const own = folder;
   const wrong = entry.storeAs;
-  const step = (async () => {
-    const next = { have: 0, storeAs: crypto.randomUUID(), isSecondTry };
+  const drop = async () => {
+    const next = { have: 0, storeAs: crypto.randomUUID(), isKept: false, ...changes };
     const problem = state === 'failed' ? PROBLEMS.different : null;
     entry.isWrong = !(await keepEntry(entry, { ...next, state, problem }));
     if (entry.isWrong) return false;
     Object.assign(entry, next);
     await removeFile(own, wrong);
     return true;
-  })();
-  settling.add(step);
-  return step.finally(() => settling.delete(step));
+  };
+  return settle(drop());
 }
 async function reloadPage() {
   await Promise.race([Promise.allSettled(settling), wait(SETTLE_TIMEOUT)]);
   location.reload();
 }
 
-const tryAgain = (entry) => download(entry, true);
+const tryAgain = (entry) => download(entry, { isAsked: true });
 /** Someone asks for it once more, so it may also be wrong once more. It is stored as paused: if the other device isn't
     there now, it still counts after a reload. */
 async function startAfresh(entry) {
-  const isStored = entry.isWrong
-    ? await dropWrongCopy(entry, 'paused', false)
-    : await keepEntry(entry, { state: 'paused', isSecondTry: false });
-  if (isStored) entry.isSecondTry = false;
-  else Object.assign(entry, { state: 'failed', problem: PROBLEMS.unstored });
+  let isStored;
+  if (entry.isWrong) isStored = await dropWrongCopy(entry, 'paused', { isSecondTry: false, mustCheck: false });
+  else {
+    const size = await storedFile(entry).then(
+      (file) => file.size,
+      (error) => (error.name === 'NotFoundError' ? 0 : undefined), // or there may be one
+    );
+    const changes = {
+      isSecondTry: false,
+      isKept: size > 0 && size === entry.item.size, // it may be wrong already, and that is not one of the new tries
+      mustCheck: size !== 0 && entry.mustCheck,
+    };
+    isStored = await keepEntry(entry, { ...changes, state: 'paused' });
+    if (isStored) Object.assign(entry, changes);
+  }
+  if (!isStored) Object.assign(entry, { state: 'failed', problem: PROBLEMS.unstored });
   return isStored;
 }
 
@@ -1179,6 +1203,14 @@ async function fetchEntry(entry, signal) {
       entry.state = 'paused';
       return;
     } // onItems resumes it
+    // What was begun with a check is never finished without one: the copy that is here can be a wrong one.
+    const canCheck = (hub.device(entry.peer).protocol ?? 1) >= CHECKS_FILES;
+    if (entry.mustCheck && !canCheck) {
+      entry.state = 'paused'; // it lists its files again after a reload, and onItems continues
+      entry.problem = `${nameOf(entry.peer)} has an older Ferry now, which can’t check this file. Reload Ferry there, and it continues. Or cancel, and download it without a check.`;
+      return;
+    }
+    entry.mustCheck = canCheck;
     entry.state = 'moving';
     render();
     if (!(await keepEntry(entry))) {
@@ -1189,12 +1221,14 @@ async function fetchEntry(entry, signal) {
     const run = startRun(entry.id, entry.peer);
     let isMoved = entry.item.size === 0; // it has nothing to move, but the other device says so
     try {
-      const { isChecked } = await receive({
+      const isChecked = canCheck;
+      await receive({
         hub,
         peer: entry.peer,
         item: entry.item,
         folder,
         storeAs: entry.storeAs,
+        isChecked,
         signal,
         onProgress: (have) => {
           isMoved ||= have > before; // or it was here already, and nobody was asked
@@ -1205,7 +1239,19 @@ async function fetchEntry(entry, signal) {
         onCheck: () => startChecking(run, entry.item.size),
       }).finally(() => stopped(run)); // at once, not after a pause before the next try
       if (isMoved || isChecked) recordSpeed(entry.peer, entry.id);
-      if (!(await keepEntry(entry, { state: 'saved', isChecked }))) {
+      let stored;
+      const finish = async () => {
+        // Read before it is called saved, so that nothing can come between that and handing it over.
+        if (!isText(entry.item)) stored = await storedFile(entry).catch(() => null);
+        if (signal.aborted) return false;
+        const isStored = await keepEntry(entry, { state: 'saved', isChecked });
+        // Cancelled or signed out meanwhile: it goes nowhere. After signing in again it is only compared once more.
+        if (signal.aborted) await keepEntry(entry, { state: 'paused' });
+        return isStored;
+      };
+      const isStored = await settle(finish());
+      if (signal.aborted || entry.isForgotten) return;
+      if (!isStored) {
         Object.assign(entry, { state: 'failed', problem: PROBLEMS.disk }); // all of it is here, for the next try
         return;
       }
@@ -1213,7 +1259,7 @@ async function fetchEntry(entry, signal) {
       confirmArrival(entry);
       if (isText(entry.item)) return readText(entry);
       render();
-      return save(entry);
+      return stored ? handOver(named(stored, entry.item)) : save(entry); // that tells what is wrong with it
     } catch (error) {
       recordProblem(entry.peer, error);
       if (error.code === 'cancelled') return;
@@ -1227,7 +1273,7 @@ async function fetchEntry(entry, signal) {
         // Once more from the start, by itself. That is stored first, so that a lost connection or a reload at any
         // moment doesn't make it go on for ever. It also has to be finished when the user signs out meanwhile.
         const isLast = entry.isSecondTry;
-        const isStored = await dropWrongCopy(entry, isLast ? 'failed' : 'moving', true);
+        const isStored = await dropWrongCopy(entry, isLast ? 'failed' : 'moving', { isSecondTry: !entry.isKept });
         if (isLast || !isStored) {
           Object.assign(entry, { state: 'failed', problem: isLast ? PROBLEMS.different : PROBLEMS.differentOnce });
           return;
@@ -1305,12 +1351,13 @@ function handOver(file) {
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 10 * 60_000);
 }
+const named = (stored, { name, type }) => new File([stored], name, { type: type || 'application/octet-stream' });
 /** Hand the finished file to the browser's normal downloads. */
 async function save(entry) {
   try {
     const stored = await storedFile(entry);
-    if (ended) return;
-    handOver(new File([stored], entry.item.name, { type: entry.item.type || 'application/octet-stream' }));
+    if (ended || entry.isForgotten) return;
+    handOver(named(stored, entry.item));
     if (entry.isUnread) {
       entry.isUnread = false;
       render();
@@ -1330,10 +1377,14 @@ async function save(entry) {
 
 function cancel(entry) {
   const wasOffered = hub.device(entry.peer)?.online && entry.state !== 'saved';
+  // At once, so that it also counts if the page closes now. The file goes when the disk worker has let go of it.
+  entry.isForgotten = true;
   running.get(entry.id)?.abort();
   const { id, peer, from, item } = entry;
+  db.remove('inbox', id).catch((error) => console.info('Not removed:', error));
   setTimeout(
     () =>
+      inbox.get(id) === entry && // or the other device has withdrawn it meanwhile
       forget(entry).then(() => {
         if (wasOffered && !ended) inbox.set(id, { id, peer, from, item, state: 'offered', have: 0, at: Date.now() });
         render();
@@ -1713,7 +1764,9 @@ function render() {
     : 'Add your phone or tablet first: open Devices, then Show pairing code.';
   const offered = entries.filter((e) => e.state === 'offered' && hub.device(e.peer)?.online);
   $('download-all').hidden = offered.length < 2;
-  $('download-all').onclick = () => offered.forEach(download);
+  $('download-all').onclick = () => {
+    for (const entry of offered) download(entry);
+  };
   $('arrivals').replaceChildren(
     ...entries.map((entry, i) => {
       const { item, state } = entry;
@@ -1970,9 +2023,9 @@ $('logout').onclick = async () => {
   if (ended) return;
   if (response?.status === 409) return endSession(); // another account is signed in, and stays so
   if (!response?.ok) return toast('Could not sign out. Check your internet connection and try again.');
-  await deviceDb.removeIf('kv', 'account', account.id);
-  if (ended) return;
+  endSession('signingOut'); // at once: from here on this page may not send or receive anything for the account
   pages.postMessage(null);
+  await Promise.race([deviceDb.removeIf('kv', 'account', account.id), wait(SETTLE_TIMEOUT)]).catch(console.warn);
   reloadPage();
 };
 

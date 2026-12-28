@@ -45,7 +45,7 @@ export const PACKED_TYPES = new Set(
     with the last one. */
 export const REOPEN_AFTER = [1, 3, 10, 30];
 
-/** Signing out waits this long for the result of a comparison to be stored. */
+/** Signing out waits at most this long for what is just being stored. */
 export const SETTLE_TIMEOUT = 3 * SECOND;
 
 /* Devices */

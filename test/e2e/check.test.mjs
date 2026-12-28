@@ -8,7 +8,7 @@ import { ACCOUNT_CHANNEL, BLOCK } from '../../public/constants.js';
 import { PHONE, pairingCode, ready, signIn, signOut, startBrowsers } from '../helpers/browser.mjs';
 import { startServer } from '../helpers/server.mjs';
 
-const TESTS = 23;
+const TESTS = 29;
 const DISK = readFileSync(new URL('../../public/disk.js', import.meta.url), 'utf8');
 let server;
 let browsers;
@@ -30,22 +30,37 @@ before(async () => {
   await phone.context.addInitScript(() => {
     // Storage that fails, or takes long, for the records of files with something in them. Also after a reload.
     const { put } = IDBObjectStore.prototype;
+    globalThis.states = [];
+    globalThis.waits = 0; // how often something was held up in this page
     IDBObjectStore.prototype.put = function (value, ...key) {
       const request = put.call(this, value, ...key);
+      if (this.name !== 'inbox') return request;
+      globalThis.states.push(value.state);
       const { on, slow } = JSON.parse(localStorage.breaks ?? '{}');
-      if (
-        this.name !== 'inbox' ||
-        !on ||
-        (on !== 'all' && value.state !== on && !(on === 'second' && value.isSecondTry))
-      )
-        return request;
+      const isMeant =
+        on === 'all' ||
+        on === value.state ||
+        (on === 'second' && value.isSecondTry) ||
+        (on === 'start' && value.state === 'moving' && !value.isSecondTry);
+      if (!isMeant) return request;
       if (!slow) this.transaction.abort();
       const until = Date.now() + slow;
       const goOn = () => {
-        if (Date.now() < until) this.get('nothing').onsuccess = goOn;
+        if (Date.now() < until && !globalThis.isOpen) this.get('nothing').onsuccess = goOn;
       };
-      if (slow) goOn();
+      if (slow) {
+        globalThis.waits++;
+        goOn();
+      }
       return request;
+    };
+    const { getFile } = FileSystemFileHandle.prototype;
+    FileSystemFileHandle.prototype.getFile = async function () {
+      if (JSON.parse(localStorage.breaks ?? '{}').on === 'read' && !globalThis.isOpen) {
+        globalThis.waits++;
+        while (!globalThis.isOpen) await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      return getFile.call(this);
     };
   });
   await laptop.context.addInitScript(() => {
@@ -54,8 +69,20 @@ before(async () => {
     globalThis.reads = 0;
     const { send } = RTCDataChannel.prototype;
     RTCDataChannel.prototype.send = function (data) {
-      if (typeof data !== 'string') globalThis.bytes += data.byteLength;
+      if (typeof data !== 'string') {
+        globalThis.bytes += data.byteLength;
+        localStorage.total = Number(localStorage.total ?? 0) + data.byteLength; // also counts through a reload
+        if (localStorage.isWrong) {
+          data = data.slice();
+          data[0] ^= 1;
+        }
+      }
       return send.call(this, globalThis.change?.(data) ?? data);
+    };
+    // To the other device this page is one of version 1.5 then.
+    const { send: tell } = WebSocket.prototype;
+    WebSocket.prototype.send = function (data) {
+      return tell.call(this, localStorage.isOld ? data.replace('"protocol":4', '"protocol":3') : data);
     };
     const { arrayBuffer } = Blob.prototype;
     Blob.prototype.arrayBuffer = function () {
@@ -165,7 +192,10 @@ const removeAll = async () => {
   const remove = L.locator('#sent').getByRole('button', { name: /^Remove/ });
   for (let n = await remove.count(); n > 0; n--) await remove.first().click();
   const clear = P.locator('#arrivals').getByRole('button', { name: /^Clear/ });
-  for (let n = await clear.count(); n > 0; n--) await clear.first().click();
+  for (let n = await clear.count(); n > 0; n--) {
+    await clear.first().click();
+    await P.waitForFunction((n) => document.querySelectorAll('#arrivals [aria-label^="Clear"]').length < n, n);
+  }
   await P.locator('#arrivals li').first().waitFor({ state: 'detached' });
 };
 
@@ -671,6 +701,320 @@ test('signing out while a wrong copy is being noted finishes that first, but nev
   assert.deepEqual(browsers.problems, []);
   passed++;
 });
+
+/** What the laptop is from now on: its files arrive damaged, or it has the version before this one. */
+const laptopIs = (what) =>
+  L.evaluate(({ isWrong, isOld }) => {
+    localStorage.isWrong = isWrong ? 'yes' : '';
+    localStorage.isOld = isOld ? 'yes' : '';
+  }, what);
+const total = () => L.evaluate(() => Number(localStorage.total ?? 0));
+const both = () => Promise.all([L, P].map((page) => page.locator('#status', { hasText: 'connected' }).waitFor()));
+const isWaiting = (name) => arrival(name).getByText('has an older Ferry now, which can’t check this file').waitFor();
+const records = () => P.evaluate(async () => (await ferry()).db.all('inbox'));
+/** Everything the phone's browser was given to download. */
+function watchDownloads() {
+  const got = [];
+  const add = (download) => got.push(download);
+  P.on('download', add);
+  return { got, stop: () => P.off('download', add) };
+}
+
+test('a copy that has to be compared is never taken from a device that can not compare', async () => {
+  const downloads = watchDownloads();
+  // All of a wrong copy, whose record says that nothing is here.
+  const name = 'Downgraded.bin';
+  const data = await offer(name, 50_000);
+  await laptopIs({ isWrong: true });
+  await breaks('failed');
+  await start(name);
+  await twice(name);
+  assert.deepEqual(await stored(), [data.length]);
+  await breaks(null);
+  // Version 1.5 on the phone would not know this copy, and begin again.
+  const [record] = await records();
+  assert.equal(record.storeAs, undefined);
+  assert.equal(record.mustCheck, true);
+  await laptopIs({ isWrong: true, isOld: true });
+  await openAgain(L);
+  const before = await total();
+  for (let i = 0; i < 2; i++) {
+    await openAgain(P);
+    await both();
+    await P.waitForTimeout(700);
+    assert.equal(downloads.got.length, 0, 'the wrong copy is not handed over');
+    await isWaiting(name);
+  }
+  assert.equal(await total(), before);
+  assert.deepEqual(await stored(), [data.length]);
+  // It goes on by itself when the other device can compare again.
+  await laptopIs({ isWrong: true });
+  await openAgain(L);
+  await twice(name);
+  assert.equal(await total(), before);
+  assert.deepEqual(await stored(), []);
+  // Someone asks for it once more, and nothing of it is here: then it is honest to take it without a check.
+  await laptopIs({ isOld: true });
+  await openAgain(L);
+  await both();
+  assert.equal(downloads.got.length, 0);
+  const [download] = await Promise.all([P.waitForEvent('download'), tryAgain(name)]);
+  assert.equal(await contentOf(download), sha(data));
+  await arrival(name).getByText('Not checked, the other device has an older Ferry.').waitFor();
+  await removeAll();
+
+  // A part, begun with a check. Cancel, and it can be had without one.
+  await laptopIs({});
+  await openAgain(L);
+  await both();
+  const part = await offer('Part.bin', 50_000);
+  await leave(await remember('Part.bin'), randomBytes(20_000), { mustCheck: true });
+  await laptopIs({ isOld: true });
+  await Promise.all([openAgain(L), openAgain(P)]);
+  await isWaiting('Part.bin');
+  await arrival('Part.bin')
+    .getByRole('button', { name: /^Cancel/ })
+    .click();
+  const [fresh] = await Promise.all([P.waitForEvent('download'), start('Part.bin')]);
+  assert.equal(await contentOf(fresh), sha(part));
+  downloads.stop();
+  await removeAll();
+  await laptopIs({});
+  await openAgain(L);
+  await both();
+  passed++;
+});
+
+test('a device that signs out sends and receives nothing more, also while something is being stored', async () => {
+  // The phone offers a file, and still has to store that another one was wrong.
+  const path = join(browsers.dir, 'Offered.bin');
+  writeFileSync(path, randomBytes(1000));
+  await P.setInputFiles('#picker', path);
+  const offered = L.locator('#arrivals li', { hasText: 'Offered.bin' });
+  await offered.getByRole('button', { name: 'Download' }).waitFor();
+  await offer('Wrong.bin', 5000);
+  await laptopIs({ isWrong: true });
+  await breaks('failed', 1e9);
+  await start('Wrong.bin');
+  await P.waitForFunction(() => globalThis.waits === 1);
+  await P.evaluate(() => {
+    globalThis.sent = 0;
+    const { send } = WebSocket.prototype;
+    WebSocket.prototype.send = function (data) {
+      globalThis.sent++;
+      return send.call(this, data);
+    };
+  });
+  await P.getByRole('button', { name: 'Devices', exact: true }).click();
+  await Promise.all([
+    P.waitForResponse((response) => response.url().includes('/auth/logout')),
+    P.getByRole('button', { name: 'Sign out' }).click(),
+  ]);
+  await offered.getByText('Open Ferry there to download.').waitFor({ timeout: 1500 }); // it can't be asked any more
+  await P.getByRole('heading', { name: 'Signing out…' }).waitFor({ timeout: 1000 });
+  const open = await P.evaluate(() => {
+    globalThis.sent = 0;
+    return globalThis.sockets.filter((socket) => socket.readyState < WebSocket.CLOSING).length;
+  });
+  assert.equal(open, 0);
+  await P.waitForTimeout(500);
+  assert.equal(await P.evaluate(() => globalThis.sent), 0);
+  await P.getByRole('link', { name: 'Sign in with GitHub' }).waitFor();
+  await breaks(null);
+  await signIn(P);
+  await ready(P);
+  await twice('Wrong.bin');
+  await laptopIs({});
+  await P.locator('#sent')
+    .getByRole('button', { name: /^Remove/ })
+    .click();
+  await removeAll();
+  passed++;
+});
+
+test('Try again gives two whole tries, also when a complete copy is here that nobody has judged', async () => {
+  const name = 'Judged again.bin';
+  const data = await offer(name, 50_000);
+  await laptopIs({ isWrong: true });
+  await breaks('failed');
+  await start(name);
+  await twice(name);
+  await breaks('all');
+  await meetAgain();
+  await unstored(name);
+  await breaks(null);
+  const before = await total();
+  await arrival(name).getByRole('button', { name: 'Try again' }).dblclick();
+  await twice(name);
+  assert.equal((await total()) - before, 2 * data.length);
+  assert.deepEqual(await stored(), []);
+  await laptopIs({});
+  await removeAll();
+  passed++;
+});
+
+test('Download all begins each file as one that is new', async () => {
+  const names = ['One.bin', 'Two.bin', 'Three.bin'];
+  for (const name of names) await offer(name, 1000);
+  await P.evaluate(() => {
+    globalThis.states = [];
+  });
+  await P.getByRole('button', { name: 'Download all' }).click();
+  for (const name of names) await arrived(name);
+  assert.deepEqual(await P.evaluate(() => globalThis.states), [
+    'moving',
+    'saved',
+    'moving',
+    'saved',
+    'moving',
+    'saved',
+  ]);
+  await removeAll();
+  passed++;
+});
+
+/* ---------- every interruption at every point where a download waits for something ---------- */
+const SIZE = 5000;
+const EVENTS = {
+  cancel: (name) =>
+    arrival(name)
+      .getByRole('button', { name: /^Cancel/ })
+      .click(),
+  withdraw: async (name) => {
+    await L.locator('#sent')
+      .getByRole('button', { name: /^Remove/ })
+      .click();
+    await arrival(name).waitFor({ state: 'detached' });
+  },
+  'sign out': async () => {
+    await P.getByRole('button', { name: 'Devices', exact: true }).click();
+    await P.getByRole('button', { name: 'Sign out' }).click();
+    await P.getByRole('heading', { name: 'Signing out…' })
+      .or(P.getByRole('link', { name: 'Sign in with GitHub' }))
+      .waitFor();
+  },
+  'sign out in another tab': async () => {
+    await P.evaluate((channel) => {
+      // As seen by this page. A BroadcastChannel doesn't hear itself, but this is another one.
+      new BroadcastChannel(channel).postMessage(null);
+    }, ACCOUNT_CHANNEL);
+    await P.locator('#view-stopped').waitFor();
+  },
+  reload: () => P.reload(),
+  'an older version there': async (_, isWrong) => {
+    await laptopIs({ isWrong, isOld: true });
+    await openAgain(L);
+    await both();
+  },
+};
+/** Where it waits, what makes it wait there, and whether that is about a wrong copy, a right one, or both. */
+const POINTS = [
+  ['before the first byte', 'start', [true, false]],
+  ['during the check', 'check', [true, false]],
+  ['storing that it is wrong', 'second', [true]],
+  ['storing that it is wrong again', 'failed', [true]],
+  ['reading it for the download', 'read', [false]],
+  ['storing that it is right', 'saved', [false]],
+];
+async function interrupt(event, on, isWrong) {
+  const name = 'Table.bin';
+  const data = await offer(name, SIZE);
+  await laptopIs({ isWrong });
+  const before = await total();
+  const downloads = watchDownloads();
+  if (on === 'check') {
+    await holdPrints();
+    await start(name);
+    await L.waitForFunction(() => globalThis.held.length === 1);
+  } else {
+    await breaks(on, 1e9);
+    await start(name);
+    await P.waitForFunction(() => globalThis.waits === 1);
+  }
+  await EVENTS[event](name, isWrong);
+  await Promise.all([
+    P.evaluate(() => {
+      localStorage.breaks = '{}';
+      globalThis.isOpen = true;
+    }),
+    L.evaluate(() => {
+      globalThis.holds = [];
+      for (const release of globalThis.held ?? []) release();
+    }),
+  ]).catch(() => {}); // the page can be on its way to another one
+  const delivered = L.locator('#sent').getByText('delivered to');
+  const isGone = event === 'cancel' || event === 'withdraw';
+  if (isGone) {
+    await P.waitForTimeout(600);
+    assert.equal(downloads.got.length, 0, 'nothing is downloaded');
+    assert.equal(await delivered.count(), 0, 'and nothing is said to have arrived');
+    assert.deepEqual(await records(), []);
+    assert.deepEqual(await stored(), []);
+    if (event === 'cancel') await P.getByRole('button', { name: `Download ${name}` }).waitFor();
+  } else {
+    if (event.startsWith('sign out')) {
+      if (event === 'sign out') {
+        await P.getByRole('link', { name: 'Sign in with GitHub' }).waitFor();
+        await signIn(P);
+      } else {
+        await P.waitForTimeout(100);
+        assert.equal(downloads.got.length, 0);
+        await P.reload();
+      }
+    }
+    await ready(P);
+    await breaks(null); // if that page was leaving
+    if (event.startsWith('an older')) {
+      await P.waitForTimeout(300);
+      if (isWrong) assert.equal(downloads.got.length, 0);
+      await laptopIs({ isWrong });
+      await openAgain(L);
+    }
+    await both();
+    // Signed out or closed before it was even noted: then it is still on offer.
+    const offered = P.getByRole('button', { name: `Download ${name}` });
+    if (on === 'start') {
+      await P.waitForTimeout(300);
+      if (await offered.count()) await offered.click();
+    }
+    // In the end it is what it would have been without an interruption.
+    if (isWrong) await twice(name);
+    else {
+      await arrived(name);
+      assert.equal(downloads.got.length, 1, 'downloaded once');
+      assert.equal(await contentOf(downloads.got[0]), sha(data));
+    }
+    assert.deepEqual(await stored(), isWrong ? [] : [SIZE]);
+  }
+  if (isWrong) assert.equal(downloads.got.length, 0, 'a wrong copy never gets out');
+  assert.ok((await total()) - before <= (isWrong ? 2 : 1) * SIZE, 'no byte moves more often than it has to');
+  downloads.stop();
+  // Start the next one with nothing left, in new pages.
+  await laptopIs({});
+  const remove = L.locator('#sent').getByRole('button', { name: /^Remove/ });
+  if (await remove.count()) await remove.click();
+  const clear = P.locator('#arrivals').getByRole('button', { name: /^Clear/ });
+  if (await clear.count()) await clear.click();
+  await P.locator('#arrivals li').waitFor({ state: 'detached' });
+  await Promise.all([openAgain(L), openAgain(P)]);
+  await both();
+}
+for (const isWrong of [true, false])
+  test(`a ${isWrong ? 'wrong' : 'right'} copy keeps every promise, whenever it is interrupted`, async (t) => {
+    let done = 0;
+    let count = 0;
+    for (const [where, on, copies] of POINTS)
+      if (copies.includes(isWrong))
+        for (const event of Object.keys(EVENTS)) {
+          assert.equal(done, count++, 'after a failure the rest would only fail too');
+          await t.test(`${where}: ${event}`, async () => {
+            await interrupt(event, on, isWrong);
+            done++;
+          });
+        }
+    assert.deepEqual(browsers.problems, []);
+    if (done === count) passed++;
+  });
 
 /** The laptop's fingerprints wait: of a 'block', or the one at the 'end'. */
 const holdPrints = () =>
