@@ -126,6 +126,7 @@ const breakStorage = (context) =>
   context.addInitScript(() => {
     const real = FileSystemFileHandle.prototype.getFile;
     FileSystemFileHandle.prototype.getFile = async function () {
+      if (localStorage.getItem('broken') === 'range') throw new RangeError('Something else');
       if (localStorage.getItem('broken')) throw new DOMException('Busy', 'NotReadableError');
       return real.call(this);
     };
@@ -543,9 +544,30 @@ test('nothing is deleted when the records cannot be read, or what arrived cannot
   await page.reload();
   await page.locator('#arrivals .problem', { hasText: 'It has arrived, but can’t be read right now' }).waitFor();
   assert.equal((await stored(page)).length, before + 2);
+  // The kind of error doesn't matter, as long as the file is not known to be gone.
+  await page.evaluate(() => localStorage.setItem('broken', 'range'));
+  await page.reload();
+  await page.locator('#arrivals .problem', { hasText: 'It has arrived, but can’t be read right now' }).waitFor();
+  await page.getByRole('button', { name: 'Save again got.txt' }).click();
+  await page.locator('#arrivals .problem').nth(1).waitFor();
+  assert.equal((await stored(page)).length, before + 2);
   await storageWorks(page, true);
   await page.getByText('words that arrived').waitFor();
   await download2(page);
+
+  // Too long to be a text that Ferry stored: that one is no use, so it goes.
+  await page.evaluate(async () => {
+    const { db, folder, openFolder } = await ferry();
+    const { MAX_TEXT } = await import('/constants.js');
+    const { storeAs } = (await db.all('inbox')).find((entry) => entry.item.kind);
+    const file = await (await (await openFolder(folder)).getFileHandle(storeAs)).createWritable();
+    await file.write('x'.repeat(MAX_TEXT + 1));
+    await file.close();
+  });
+  await page.reload();
+  await page.getByText('A text is no longer stored here').waitFor();
+  await page.getByRole('button', { name: 'Save again got.txt' }).waitFor();
+  await untilStored(page, before + 1);
 
   // A file that nothing refers to, while the records can't be read: it could be anything, so it stays.
   await page.evaluate(async () => {
@@ -576,7 +598,7 @@ test('nothing is deleted when the records cannot be read, or what arrived cannot
   async function download2(page) {
     const [file] = await Promise.all([
       page.waitForEvent('download'),
-      page.getByRole('button', { name: 'Save again got.txt' }).click(),
+      page.getByRole('button', { name: /^(Save|Try) again got\.txt$/ }).click(),
     ]);
     assert.equal(file.suggestedFilename(), 'got.txt');
   }

@@ -1152,13 +1152,14 @@ async function discardPart(entry) {
 const storedFile = async (entry) => (await (await openFolder(folder)).getFileHandle(entry.storeAs)).getFile();
 
 /** For good. After any other error the file may still be there, and is often the only copy. */
-const isLost = (error) => error.name === 'NotFoundError' || error instanceof RangeError;
+class TooLongError extends Error {}
+const isLost = (error) => error.name === 'NotFoundError' || error instanceof TooLongError;
 
 /** Take a text that has arrived into the page, to show it. */
 async function readText(entry) {
   try {
     const stored = await storedFile(entry);
-    if (stored.size > MAX_TEXT) throw new RangeError('Too long for a text');
+    if (stored.size > MAX_TEXT) throw new TooLongError('Too long for a text');
     const text = await stored.text();
     if (ended) return;
     entry.text = text;
