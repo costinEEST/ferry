@@ -201,7 +201,9 @@ test('a dropped folder arrives as an archive with everything in it, and a file n
   const listing = execFileSync('unzip', ['-v', archive], { encoding: 'utf8' });
   assert.match(listing, /Stored.*photo\.jpg/);
   assert.match(listing, /Defl.*notes\.txt/);
-  await sentRow(laptop.page, 'Vacanță 2026.zip').filter({ hasText: 'delivered to' }).waitFor();
+  await sentRow(laptop.page, 'Vacanță 2026.zip')
+    .filter({ hasText: /delivered to .+ \(checked\)/ })
+    .waitFor();
   await tidy();
   passed++;
 });

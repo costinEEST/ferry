@@ -143,6 +143,10 @@ const PROBLEMS = {
   full: ['There was not enough free space.', 'Free some up on the device that receives.'],
   disk: ["The browser couldn't save the file.", 'Private windows may not allow it. Use a normal window.'],
   changed: ['The file was changed or moved.', 'Send it again.'],
+  different: [
+    'What arrived was not identical to the original.',
+    'It was not saved. Ferry gets it again once by itself.',
+  ],
   gone: ['The file was no longer offered.', 'Send it again.'],
   unread: ["The file couldn't be read right now.", 'It continues by itself.'],
 };

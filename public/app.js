@@ -84,11 +84,11 @@ let isChosen = false; // did the user pick the target on this page? If not, it f
 let lostTarget = ''; // name of the chosen device that was removed
 let hideWords = false; // show "Text" instead of the first words of what was sent
 let unstored = []; // files that wait for a destination and didn't fit in storage
-let outbox = []; // what we offer: { id, name, size, type, at, to: null | [ids], got: [ids], file, kind, label, batch, n, unsaved, share, storeAs }
+let outbox = []; // what we offer: { id, name, size, type, at, to: null | [ids], got: [ids], checked: [ids], file, kind, label, batch, n, unsaved, share, storeAs }
 let preparing = []; // folders on their way to the outbox: { id, name, source, to, state, count, have, total, problem, controller }
 const giving = new Map(); // `${item}:${peer}` -> bytes confirmed
 const uploads = new Set(); // an AbortController for each file being sent
-const inbox = new Map(); // `${peer}:${item}` -> { id, peer, from, item, state, have, storeAs, at, problem, text, isOpen }
+const inbox = new Map(); // `${peer}:${item}` -> { id, peer, from, item, state, have, storeAs, at, problem, text, isOpen, isChecked, isSecondTry }
 const partLists = new Map(); // peer -> a list of offers that has not arrived in full
 const running = new Map(); // inbox id -> AbortController
 
@@ -167,7 +167,18 @@ function endSession() {
   outbox = [];
   shares = [];
   unstored = [];
-  for (const map of [inbox, giving, partLists, progressNodes, known, moving, notes, connectionNodes, answeredAt])
+  for (const map of [
+    inbox,
+    giving,
+    partLists,
+    progressNodes,
+    known,
+    moving,
+    checking,
+    notes,
+    connectionNodes,
+    answeredAt,
+  ])
     map.clear();
   for (const id of [
     'connections',
@@ -873,6 +884,7 @@ async function onWant({ detail: request }) {
         }
       },
       onLook: (facts, seen) => looked(run, facts, seen),
+      onCheck: () => startChecking(run, item.size),
     }).finally(() => stopped(run));
     recordSpeed(request.from, key);
   } catch (error) {
@@ -885,10 +897,11 @@ async function onWant({ detail: request }) {
   render();
 }
 
-function onGot({ detail: { from, item: id } }) {
+function onGot({ detail: { from, item: id, same } }) {
   const item = outbox.find((i) => i.id === id);
   if (!item || item.got.includes(from)) return;
   item.got.push(from);
+  if (same === true) item.checked = [...(item.checked ?? []), from];
   if (!item.unsaved) saveItem(item).catch(() => {});
   toast(`${nameOf(from) || 'Your device'} has ${isText(item) ? 'your text' : item.name}`);
   render();
@@ -1067,7 +1080,7 @@ function onItems({ detail }) {
       added.push(item);
       if (isText(item)) download(news); // small, and there is nothing to decide
     } else if (entry.state === 'saved')
-      hub.signal(from, { t: 'got', item: item.id }); // they missed our confirmation
+      confirmArrival(entry); // they missed it
     else if (entry.state === 'paused') download(entry);
   }
   // Withdrawn by the sender.
@@ -1082,6 +1095,10 @@ function onItems({ detail }) {
   if (ask) sendItems(from);
   render();
 }
+
+/** Tell the sender that it has arrived, and whether it is the same as the original. */
+const confirmArrival = ({ peer, item, isChecked }) =>
+  hub.signal(peer, { t: 'got', item: item.id, ...(isChecked && { same: true }) });
 
 // One download at a time gives each the full speed of the connection. Texts don't wait behind a large file.
 const lines = { file: Promise.resolve(), text: Promise.resolve() };
@@ -1110,6 +1127,7 @@ async function fetchEntry(entry, signal) {
     disk: "This browser couldn't save the file. Private windows don't allow it.",
     changed: 'The file was changed or moved on the other device. Send it again.',
     gone: 'The other device no longer offers this file.',
+    different: 'What arrived was not identical to the original, twice. Nothing was saved. You can try again.',
   };
   let tries = 0;
   while (!signal.aborted) {
@@ -1125,7 +1143,7 @@ async function fetchEntry(entry, signal) {
     const run = { key: entry.id, peer: entry.peer };
     let isMoved = entry.item.size === 0; // it has nothing to move, but the other device says so
     try {
-      await receive({
+      const { isChecked } = await receive({
         hub,
         peer: entry.peer,
         item: entry.item,
@@ -1138,11 +1156,13 @@ async function fetchEntry(entry, signal) {
           progress(entry.id, have, entry.item.size);
         },
         onLook: (facts, seen) => looked(run, facts, seen),
+        onCheck: () => startChecking(run, entry.item.size),
       }).finally(() => stopped(run)); // at once, not after a pause before the next try
-      if (isMoved) recordSpeed(entry.peer, entry.id);
+      if (isMoved || isChecked) recordSpeed(entry.peer, entry.id);
       entry.state = 'saved';
-      await db.put('inbox', { ...saved, state: 'saved', have: entry.have });
-      hub.signal(entry.peer, { t: 'got', item: entry.item.id });
+      entry.isChecked = isChecked;
+      await db.put('inbox', { ...saved, state: 'saved', have: entry.have, isChecked });
+      confirmArrival(entry);
       if (isText(entry.item)) return readText(entry);
       render();
       return save(entry);
@@ -1153,6 +1173,18 @@ async function fetchEntry(entry, signal) {
         entry.state = 'paused'; // it lists the file again when it can read it, and onItems continues
         entry.problem = `${nameOf(entry.peer) || 'The other device'} can’t read this file right now. What has arrived is kept, and it continues by itself.`;
         return;
+      }
+      if (error.code === 'different') {
+        await discardPart(entry);
+        // Once more from the start. This is stored with the file, so that a lost connection or a reload in between
+        // doesn't make it go on for ever.
+        entry.isSecondTry = !entry.isSecondTry;
+        if (entry.isSecondTry) {
+          toast(
+            `${isText(entry.item) ? 'A text' : entry.item.name} did not arrive as it was. Ferry gets it once more.`,
+          );
+          continue;
+        }
       }
       if (error.code !== 'lost' && error.code !== 'blocked') {
         entry.state = 'failed';
@@ -1289,8 +1321,14 @@ function looked(run, facts, seen) {
   if (node?.last) progress(key, ...node.last); // the speed has to fall when nothing comes any more
   renderConnections();
 }
+const checking = new Set(); // the keys of transfers that are only being compared
+function startChecking({ key }, size) {
+  checking.add(key);
+  progress(key, size, size);
+}
 /** However it ended. Another transfer with the same device may still run. */
 function stopped(run) {
+  checking.delete(run.key);
   if (moving.delete(run)) renderConnections();
 }
 /** It went well. A small file is gone too fast to have a speed, so the one before stays. */
@@ -1461,6 +1499,15 @@ function progress(key, have, size) {
   node.line.style.width = `${part * 100}%`;
   node.boat.style.left = `calc((100% - 30px) * ${part})`;
   node.route.setAttribute('aria-valuenow', Math.round(part * 100));
+  if (checking.has(key)) {
+    // An empty file has a full bar here too.
+    node.line.style.width = '100%';
+    node.boat.style.left = 'calc(100% - 30px)';
+    node.route.setAttribute('aria-valuenow', 100);
+    node.route.setAttribute('aria-valuetext', 'Checking');
+    setText(node.text, 'Checking…');
+    return setText(node.pace, '');
+  }
   node.text.textContent = `${formatSize(have)} of ${formatSize(size)}`;
   const { speed, left } = node.meter.read(have, size);
   const { meter } = node;
@@ -1548,7 +1595,9 @@ function render() {
   $('sent').replaceChildren(
     ...outbox.map((item, i) => {
       const moving = others.filter((d) => giving.has(`${item.id}:${d.id}`));
-      const got = item.got.map((id) => nameOf(id) || 'a removed device');
+      const got = item.got.map(
+        (id) => (nameOf(id) || 'a removed device') + (item.checked?.includes(id) && !isText(item) ? ' (checked)' : ''),
+      );
       const waiting = targetsOf(item).filter((id) => !item.got.includes(id) && !moving.some((m) => m.id === id));
       const text = h('span', {});
       const parts = [isText(item) ? 'Text' : formatSize(item.size)];
@@ -1652,7 +1701,13 @@ function render() {
           text.classList.add('problem');
           buttons = [main('Try again', () => (isText(item) ? tryNow() : save(entry))), clear];
         } else {
-          text.textContent = `${facts}, in your downloads`;
+          const check =
+            entry.isChecked === undefined // from before version 1.6
+              ? ''
+              : entry.isChecked
+                ? '. Identical to the original.'
+                : '. Not checked, the other device has an older Ferry.';
+          text.textContent = `${facts}, in your downloads${check}`;
           buttons = [plain('Save again', () => save(entry)), clear];
         }
       }

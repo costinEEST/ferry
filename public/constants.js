@@ -1,7 +1,7 @@
 // Values shared by the page, the service worker, the Worker and the tests. No imports and no side effects.
 
 /** The same as in package.json. */
-export const VERSION = '1.5.0';
+export const VERSION = '1.6.0';
 
 export const SECOND = 1000;
 export const MINUTE = 60 * SECOND;
@@ -62,10 +62,11 @@ export const CLOSE = {
 /** The server closes the connection on a longer message. */
 export const MAX_MESSAGE = 64 * 1024;
 /** What a page understands. 1: a list of files is one message. 2: it can come in parts. 3: it answers a
-    connection test. */
-export const PROTOCOL = 3;
+    connection test. 4: it can compare a file it has sent with the copy that arrived. */
+export const PROTOCOL = 4;
 export const LISTS_IN_PARTS = 2;
 export const ANSWERS_TESTS = 3;
+export const CHECKS_FILES = 4;
 /** A longer list of files is sent in parts. Encryption and base64 add about a third. */
 export const MAX_OFFER_BYTES = 40 * 1024;
 export const PING_EVERY = 20 * SECOND;
@@ -76,13 +77,16 @@ export const RETRY_MAX = 30 * SECOND;
 
 /* Transfers */
 export const CHUNK = 64 * 1024;
-export const READ = 1024 * 1024;
+/** How much is read at once, and hashed at once: a change here changes every fingerprint. */
+export const BLOCK = 1024 * 1024;
 export const WINDOW = 8 * 1024 * 1024;
 export const CONNECT_TIMEOUT = 15 * SECOND;
 export const STALL_TIMEOUT = 20 * SECOND;
 export const LINGER = 1500;
 /** How often the page asks the browser about the connection while something moves. */
 export const LOOK_EVERY = SECOND;
+/** How often a device that is busy comparing a file says so, to the other one and on the page. */
+export const BUSY_EVERY = SECOND;
 /* Testing a connection: a few small messages and nothing else. */
 export const TEST_PINGS = 5;
 /** After a test, on the device that asked. The one that answers allows a bit less, as its clock starts elsewhere. */

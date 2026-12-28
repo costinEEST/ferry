@@ -166,6 +166,14 @@ The destination never gets wider by itself. When a share for one device expires 
 
 **Interrupted downloads** continue from where they stopped, as soon as both devices have Ferry open again.
 
+### Know that a file arrived whole
+
+When everything has arrived, both devices compare the file. For a moment the page says "Checking…", then the device that received it shows "Identical to the original", and the one that sent it shows "(checked)" after the other's name. You don't have to do anything.
+
+If the copy is not identical, Ferry throws it away and gets the file once more from the start. If that fails too, it stops and says so. A copy that failed the check is never saved to your downloads.
+
+"Not checked" means that the other device still has a page open from before version 1.6. The file arrived as it always did. Reload Ferry there to have the next one compared.
+
 ### See how your devices are connected
 
 While a file moves, a line under it shows the way it takes and how fast: "Direct, likely same network, 38 MB/s, about 2 min left".
@@ -192,16 +200,19 @@ sequenceDiagram
     P->>C: Encrypted request with connection details
     C->>L: Same request
     L->>P: The file, directly over Wi-Fi or the hotspot
+    L->>P: The fingerprint of the original
+    P->>L: Whether the stored copy has the same one
 ```
 
 1. **Sign-in.** GitHub confirms who you are. The Worker checks your account's numeric ID against the allowed list and sets a signed cookie. It asks GitHub for no permissions and doesn't keep the token.
 2. **Finding each other.** Each GitHub account has its own Durable Object, the hub. Devices keep a WebSocket open to it. It knows the device names and who is online, and passes on messages it can't read.
 3. **Pairing.** The pairing code is a random 128-bit key that only your devices hold. File names and connection details are encrypted with it before they reach the hub.
 4. **Transfer.** The receiving device asks for a file and says how much of it it already has. The sender reads the file in pieces and never gets more than 8 MB ahead, so a 1 GB file doesn't fill the memory. The receiver writes each piece to the browser's private storage, then hands the finished file to your downloads.
-5. **Folders.** A background worker reads the files of a folder piece by piece and writes the zip file directly to the browser's private storage, so neither a large file nor the zip file is ever in memory. Folders inside it, empty ones, names in any alphabet and file dates are kept. Photos, videos and other files that are compressed already go in as they are, since compressing them again takes long and saves nothing. The zip file is deleted when you remove or cancel it, and after a day. It is only offered when it is complete: if a file changes or can't be read meanwhile, Ferry stops and names it. If the finished zip file can't be opened for a moment, Ferry keeps it and tries again.
-6. **Text.** A text travels like a small file called `Text.txt`, over the same direct connection. The other device fetches it by itself and shows it. The words never go through the hub.
-7. **Notifications.** The Worker sends a standard Web Push message. The file name in it is encrypted with your pairing key, so the push service can't read it. For a text it only says "Text from Laptop", never what is in it.
-8. **Share menu.** Android gives the shared file to Ferry's service worker, which keeps it on the phone until the page has offered it. The file isn't uploaded.
+5. **Comparing.** WebRTC already notices a byte that changes on the way. This finds the rest: an original that changed before an interrupted download went on, or something stored wrongly. Before the file goes to your downloads, the receiver reads its stored copy back from the start and works out a fingerprint, and the sender does the same with the original. Browsers can only hash with SHA-256 what is in memory as a whole, so Ferry hashes each block of 1 MiB, and then all the hashes together with the size. The result differs from what `sha256sum` shows for the file. The sender hashes what it reads for sending, so it reads only what the other device already had a second time. In a test between two browsers on one laptop, comparing 300 MB took about a second. A phone takes longer.
+6. **Folders.** A background worker reads the files of a folder piece by piece and writes the zip file directly to the browser's private storage, so neither a large file nor the zip file is ever in memory. Folders inside it, empty ones, names in any alphabet and file dates are kept. Photos, videos and other files that are compressed already go in as they are, since compressing them again takes long and saves nothing. The zip file is deleted when you remove or cancel it, and after a day. It is only offered when it is complete: if a file changes or can't be read meanwhile, Ferry stops and names it. If the finished zip file can't be opened for a moment, Ferry keeps it and tries again.
+7. **Text.** A text travels like a small file called `Text.txt`, over the same direct connection. The other device fetches it by itself and shows it. The words never go through the hub.
+8. **Notifications.** The Worker sends a standard Web Push message. The file name in it is encrypted with your pairing key, so the push service can't read it. For a text it only says "Text from Laptop", never what is in it.
+9. **Share menu.** Android gives the shared file to Ferry's service worker, which keeps it on the phone until the page has offered it. The file isn't uploaded.
 
 **Accounts are kept apart.** Everything Ferry stores in a browser belongs to one GitHub account: files, pairing keys and device ID are in a separate database and folder for each. If someone else signs in on the same browser, they start empty, and a page left open for the first account disconnects.
 
@@ -222,6 +233,8 @@ sequenceDiagram
 - **Names that differ only in capital letters** (`Photo.jpg` and `photo.jpg`) or in how an accent is stored are both in the zip file, but macOS and Windows usually keep only one of them, or ask, when they unpack it.
 - **Symbolic links, permissions and other details of the system** are not kept in a zip file. The other device has to unpack it, and very large ones need a tool that knows ZIP64, as current systems do.
 - **A text can be up to 100 kB**, about 100,000 letters. A longer one arrives as a file to download. So does any text on a device that still has a page open from before version 1.3.
+- **The check covers the copy in Ferry's own storage.** What the browser then writes to your downloads folder can't be read back by a web page.
+- **For a folder, the zip file is compared,** from the finished zip file on. The files in it carry their own checksums, which programs check when they unpack it.
 - **A received file takes its space twice** until you clear it or a day passes: once in Ferry and once in your downloads.
 - **One tab at a time** can send and receive on a device.
 - **Up to 20 devices** for each GitHub account.
@@ -237,6 +250,8 @@ sequenceDiagram
 | "This device lost its connection to Ferry's server" | It may only have been for a moment, while the devices were finding each other through the server. Try again. If it happens again, check the internet connection on this device. |
 | "The connection ended early" | Someone cancelled it, or a device went to sleep or changed networks. Keep Ferry open and the screen on, then try again. A file continues where it stopped. |
 | "The connection was made, but then nothing came through" | The same. If it happens again, move closer to the Wi-Fi or use a hotspot. |
+| "What arrived was not identical to the original, twice" | Nothing was saved. Try again. If it happens again, add the file again on the other device, and check that no program is changing it. |
+| "Not checked, the other device has an older Ferry" | The file arrived, but the page on the other device is from before version 1.6. Reload it there. |
 | "Ferry is not open there any more" | Open Ferry on the other device. |
 | "Ferry needs a reload there" | The page on the other device is from before version 1.5. Reload it. |
 | "The other device has just done a test" | Wait a few seconds. |
@@ -357,9 +372,9 @@ npm run test:e2e                  # browser tests, about two minutes
 
 | Folder | What it covers |
 |---|---|
-| `test/unit` | The rules for folders, offers, shares and expiry, encryption, sessions, storage for each account |
+| `test/unit` | The fingerprint of a file, the rules for folders, offers, shares and expiry, encryption, sessions, storage for each account |
 | `test/server` | The real Worker and Durable Object: access rules, accounts kept apart, pairing, limits, push |
-| `test/e2e` | Separate browsers as separate devices: accounts, the share menu, text and links, folders (the zip files are opened with `unzip`), connection details and tests, data between this version's page and that of 1.2.0, a browser that updates from 1.2.0 with its service worker and stored data, a large file that is cut off and resumes, notifications, blocked networks |
+| `test/e2e` | Separate browsers as separate devices: accounts, the share menu, text and links, folders (the zip files are opened with `unzip`), connection details and tests, comparing files that were damaged, resumed or interrupted, data between this version's page and that of 1.2.0, a browser that updates from 1.2.0 with its service worker and stored data, a large file that is cut off and resumes, notifications, blocked networks |
 
 GitHub and the push service are replaced by stand-ins, so the tests need no keys. GitHub Actions runs everything on each pull request and on `main`.
 
@@ -390,7 +405,8 @@ The tests can't stand in for real Wi-Fi, a real hotspot or a real Android share 
 | `public/hub.js` | The page's connection to the hub |
 | `public/folders.js`, `public/zipper.js` | Reading a folder, and the worker that packs it into a zip file |
 | `public/connection.js` | Reading how two devices are connected, and saying it in plain words |
-| `public/transfer.js`, `public/disk.js` | Direct transfer, resuming, writing to disk |
+| `public/transfer.js`, `public/disk.js` | Direct transfer, resuming, writing to disk, comparing |
+| `public/fingerprint.js` | The fingerprint of a file |
 | `public/sw.js` | Share menu, notifications, offline shell |
 | `scripts/setup.mjs` | Creates the keys |
 | `.github/workflows/test.yml` | Runs the lint and tests on GitHub |
