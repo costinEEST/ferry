@@ -869,13 +869,19 @@ test('Try again waits when it can not tell what is here, so that no try is lost'
   const name = 'Unreadable.bin';
   const data = await offer(name, 50_000);
   await laptopIs({ isWrong: true });
-  await breaks('failed');
-  await start(name);
-  await twice(name);
-  await breaks('all');
-  await meetAgain();
-  await unstored(name);
-  await breaks(null);
+  /** A complete wrong copy is here, and after a reload nobody knows that it is wrong. */
+  const keepCopy = async (begin) => {
+    await breaks('failed');
+    await begin(name);
+    await arrival(name).locator('.problem').waitFor({ state: 'detached' });
+    await twice(name);
+    await breaks('all');
+    await meetAgain();
+    await unstored(name);
+    await breaks(null);
+    assert.deepEqual(await stored(), [data.length]);
+  };
+  await keepCopy(start);
   const fails = (times) =>
     P.evaluate((times) => {
       globalThis.unreadable = times;
@@ -894,15 +900,19 @@ test('Try again waits when it can not tell what is here, so that no try is lost'
   assert.equal((await total()) - before, 2 * data.length);
   assert.deepEqual(await stored(), []);
   // Cancelled while it is still trying to read.
+  await keepCopy(tryAgain);
   await fails(100);
-  await tryAgain(name);
-  await arrival(name)
-    .getByRole('button', { name: /^Cancel/ })
-    .click();
-  await P.waitForTimeout(1500);
-  await fails(0);
-  assert.equal((await total()) - before, 2 * data.length);
+  await movesNothing(async () => {
+    await tryAgain(name);
+    await P.waitForFunction(() => globalThis.unreadable < 100);
+    await arrival(name)
+      .getByRole('button', { name: /^Cancel/ })
+      .click();
+    await P.waitForTimeout(1500);
+    await fails(0);
+  });
   assert.deepEqual(await records(), []);
+  assert.deepEqual(await stored(), []);
   await P.getByRole('button', { name: `Download ${name}` }).waitFor();
   await laptopIs({});
   await removeAll();
