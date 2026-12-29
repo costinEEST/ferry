@@ -246,6 +246,10 @@ test('the copied details have no name, address, account or file in them', async 
     const keys = await db.get('kv', 'keys');
     return [await db.get('kv', 'deviceId'), keys.id, keys.code];
   });
+  // What was measured can be any number, so also the one of the account. Nothing else may be in those lines.
+  const measured = /^(Delay: (Not known|Under 1 ms|\d+ ms)|Speed: (Not known|[\d.]+ [kMG]?B\/s))$/gm;
+  assert.equal(text.match(measured)?.length, 2 * text.match(/^Last connection: /gm).length, text);
+  const words = text.replace(measured, '').split('\n').slice(1).join('\n');
   for (const secret of [
     ...ids,
     OWNER.login,
@@ -257,7 +261,7 @@ test('the copied details have no name, address, account or file in them', async 
     'candidate',
     '.local',
   ])
-    assert.ok(!text.split('\n').slice(1).join('\n').includes(secret), secret);
+    assert.ok(!words.includes(secret), secret);
   assert.doesNotMatch(text, /\d+\.\d+\.\d+\.\d+|[\da-f]{1,4}:[\da-f]{1,4}:/i);
   passed++;
 });
