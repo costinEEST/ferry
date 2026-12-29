@@ -169,7 +169,19 @@ function endSession(reason = CLOSE.accountChanged) {
   outbox = [];
   shares = [];
   unstored = [];
-  for (const map of [inbox, giving, partLists, progressNodes, known, moving, runs, notes, connectionNodes, answeredAt])
+  for (const map of [
+    inbox,
+    giving,
+    partLists,
+    offeredBy,
+    progressNodes,
+    known,
+    moving,
+    runs,
+    notes,
+    connectionNodes,
+    answeredAt,
+  ])
     map.clear();
   for (const id of [
     'connections',
@@ -1057,6 +1069,7 @@ function renderPreparing() {
 }
 
 /* ---------- receiving ---------- */
+const offeredBy = new Map(); // device -> the IDs of the entries for all that it offers now
 function onItems({ detail }) {
   const { from, ask } = detail;
   const items = joinOffers(partLists, detail);
@@ -1064,6 +1077,7 @@ function onItems({ detail }) {
   const now = new Set();
   const added = [];
   const at = Date.now();
+  offeredBy.set(from, now);
   for (const item of readOffers(items)) {
     const id = `${from}:${item.id}`;
     now.add(id);
@@ -1124,6 +1138,8 @@ const PROBLEMS = {
   different: 'What arrived was not identical to the original, twice. Nothing was saved. You can try again.',
   differentOnce:
     "What arrived was not identical to the original, and this browser couldn't store that. Nothing was saved. You can try again.",
+  unreadable:
+    "What is already here can't be read right now. Try again in a moment, or cancel and download the file again.",
   unstored: "This browser couldn't store what Ferry has to remember about this download, so it did not start.",
 };
 /** Store what is known about it, with these `changes`. Gives whether that worked: storage can be full or broken.
@@ -1173,6 +1189,19 @@ async function reloadPage() {
   location.reload();
 }
 
+/** How much of it is stored here. Gives nothing if that can't be told now: then it is not known either whether what is
+    here would count as one of the tries. */
+async function keptSize(entry) {
+  for (let tries = 1; tries <= 3 && !ended && !entry.isForgotten; tries++) {
+    try {
+      return (await storedFile(entry)).size;
+    } catch (error) {
+      if (error.name === 'NotFoundError') return 0;
+      console.info('Not readable now:', error);
+      await wait(200 * tries);
+    }
+  }
+}
 const tryAgain = (entry) => download(entry, { isAsked: true });
 /** Someone asks for it once more, so it may also be wrong once more. It is stored as paused: if the other device isn't
     there now, it still counts after a reload. */
@@ -1180,14 +1209,15 @@ async function startAfresh(entry) {
   let isStored;
   if (entry.isWrong) isStored = await dropWrongCopy(entry, 'paused', { isSecondTry: false, mustCheck: false });
   else {
-    const size = await storedFile(entry).then(
-      (file) => file.size,
-      (error) => (error.name === 'NotFoundError' ? 0 : undefined), // or there may be one
-    );
+    const size = await keptSize(entry);
+    if (size === undefined) {
+      Object.assign(entry, { state: 'failed', problem: PROBLEMS.unreadable });
+      return false;
+    }
     const changes = {
       isSecondTry: false,
       isKept: size > 0 && size === entry.item.size, // it may be wrong already, and that is not one of the new tries
-      mustCheck: size !== 0 && entry.mustCheck,
+      mustCheck: size > 0 && entry.mustCheck,
     };
     isStored = await keepEntry(entry, { ...changes, state: 'paused' });
     if (isStored) Object.assign(entry, changes);
@@ -1386,7 +1416,9 @@ function cancel(entry) {
     () =>
       inbox.get(id) === entry && // or the other device has withdrawn it meanwhile
       forget(entry).then(() => {
-        if (wasOffered && !ended) inbox.set(id, { id, peer, from, item, state: 'offered', have: 0, at: Date.now() });
+        // Removing it can take a while. Meanwhile it can be withdrawn, or be here again from a new list.
+        if (wasOffered && !ended && offeredBy.get(peer)?.has(id) && !inbox.has(id))
+          inbox.set(id, { id, peer, from, item, state: 'offered', have: 0, at: Date.now() });
         render();
       }),
     300,
@@ -2025,7 +2057,7 @@ $('logout').onclick = async () => {
   if (!response?.ok) return toast('Could not sign out. Check your internet connection and try again.');
   endSession('signingOut'); // at once: from here on this page may not send or receive anything for the account
   pages.postMessage(null);
-  await Promise.race([deviceDb.removeIf('kv', 'account', account.id), wait(SETTLE_TIMEOUT)]).catch(console.warn);
+  settle(deviceDb.removeIf('kv', 'account', account.id)).catch(console.warn); // together with the rest, or it takes twice as long
   reloadPage();
 };
 

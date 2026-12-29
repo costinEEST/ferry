@@ -8,7 +8,7 @@ import { ACCOUNT_CHANNEL, BLOCK } from '../../public/constants.js';
 import { PHONE, pairingCode, ready, signIn, signOut, startBrowsers } from '../helpers/browser.mjs';
 import { startServer } from '../helpers/server.mjs';
 
-const TESTS = 29;
+const TESTS = 32;
 const DISK = readFileSync(new URL('../../public/disk.js', import.meta.url), 'utf8');
 let server;
 let browsers;
@@ -54,8 +54,20 @@ before(async () => {
       }
       return request;
     };
+    // Removing from a store takes until the page is told to go on: 'inbox', or 'kv' for who is signed in.
+    const remove = IDBObjectStore.prototype.delete;
+    IDBObjectStore.prototype.delete = function (key) {
+      const request = remove.call(this, key);
+      const goOn = () => {
+        if (!globalThis.isOpen) this.get('nothing').onsuccess = goOn;
+      };
+      if (globalThis.slowRemoval?.includes(this.name) && (this.name === 'inbox' || key === 'account')) goOn();
+      return request;
+    };
+    globalThis.unreadable = 0; // so many times
     const { getFile } = FileSystemFileHandle.prototype;
     FileSystemFileHandle.prototype.getFile = async function () {
+      if (globalThis.unreadable-- > 0) throw new DOMException('Not now', 'NotReadableError');
       if (JSON.parse(localStorage.breaks ?? '{}').on === 'read' && !globalThis.isOpen) {
         globalThis.waits++;
         while (!globalThis.isOpen) await new Promise((resolve) => setTimeout(resolve, 10));
@@ -848,6 +860,126 @@ test('Try again gives two whole tries, also when a complete copy is here that no
   await twice(name);
   assert.equal((await total()) - before, 2 * data.length);
   assert.deepEqual(await stored(), []);
+  await laptopIs({});
+  await removeAll();
+  passed++;
+});
+
+test('Try again waits when it can not tell what is here, so that no try is lost', async () => {
+  const name = 'Unreadable.bin';
+  const data = await offer(name, 50_000);
+  await laptopIs({ isWrong: true });
+  await breaks('failed');
+  await start(name);
+  await twice(name);
+  await breaks('all');
+  await meetAgain();
+  await unstored(name);
+  await breaks(null);
+  const fails = (times) =>
+    P.evaluate((times) => {
+      globalThis.unreadable = times;
+    }, times);
+  await fails(100);
+  await movesNothing(async () => {
+    await tryAgain(name);
+    await arrival(name).locator('.problem', { hasText: "What is already here can't be read right now" }).waitFor();
+  });
+  assert.equal((await P.evaluate(() => globalThis.states)).includes('paused'), false, 'nothing is noted either');
+  await fails(1);
+  const before = await total();
+  await tryAgain(name);
+  await arrival(name).locator('.problem').waitFor({ state: 'detached' });
+  await twice(name);
+  assert.equal((await total()) - before, 2 * data.length);
+  assert.deepEqual(await stored(), []);
+  // Cancelled while it is still trying to read.
+  await fails(100);
+  await tryAgain(name);
+  await arrival(name)
+    .getByRole('button', { name: /^Cancel/ })
+    .click();
+  await P.waitForTimeout(1500);
+  await fails(0);
+  assert.equal((await total()) - before, 2 * data.length);
+  assert.deepEqual(await records(), []);
+  await P.getByRole('button', { name: `Download ${name}` }).waitFor();
+  await laptopIs({});
+  await removeAll();
+  passed++;
+});
+
+test('a cancelled file is only offered again if the other device still offers it', async () => {
+  const name = 'Withdrawn.bin';
+  for (const meanwhile of ['withdrawn', 'nothing', 'listed again']) {
+    const data = await offer(name, 50_000);
+    await holdPrints();
+    await start(name);
+    await checking(name);
+    await P.evaluate(() => {
+      globalThis.isOpen = false;
+      globalThis.slowRemoval = ['inbox'];
+    });
+    await arrival(name)
+      .getByRole('button', { name: /^Cancel/ })
+      .click();
+    await P.waitForTimeout(500); // it is being removed now
+    if (meanwhile === 'withdrawn') {
+      await L.locator('#sent')
+        .getByRole('button', { name: /^Remove/ })
+        .click();
+    }
+    if (meanwhile === 'listed again') await offer('Something else.txt', 1);
+    await P.waitForTimeout(300);
+    await P.evaluate(() => {
+      globalThis.isOpen = true;
+    });
+    await P.waitForTimeout(500);
+    assert.equal(await P.getByRole('button', { name: `Download ${name}` }).count(), meanwhile === 'withdrawn' ? 0 : 1);
+    assert.deepEqual(await records(), []);
+    assert.deepEqual(await stored(), []);
+    if (meanwhile !== 'withdrawn') {
+      await L.evaluate(() => {
+        globalThis.holds = [];
+        for (const release of globalThis.held) release();
+      });
+      const [download] = await Promise.all([P.waitForEvent('download'), start(name)]);
+      assert.equal(await contentOf(download), sha(data));
+      await arrived(name);
+    }
+    await L.evaluate(() => {
+      globalThis.holds = [];
+    });
+    if (await L.locator('#sent li').count()) await removeAll();
+    assert.equal(await P.locator('#arrivals li').count(), 0);
+    await Promise.all([openAgain(L), openAgain(P)]);
+    await both();
+  }
+  passed++;
+});
+
+test('signing out takes three seconds at most, whatever is slow', async () => {
+  await offer('Slow twice.bin', 5000);
+  await laptopIs({ isWrong: true });
+  await breaks('failed', 1e9);
+  await start('Slow twice.bin');
+  await P.waitForFunction(() => globalThis.waits === 1);
+  await P.evaluate(() => {
+    globalThis.slowRemoval = ['kv'];
+  });
+  await P.getByRole('button', { name: 'Devices', exact: true }).click();
+  await Promise.all([
+    P.waitForResponse((response) => response.url().includes('/auth/logout')),
+    P.getByRole('button', { name: 'Sign out' }).click(),
+  ]);
+  const at = Date.now();
+  await P.getByRole('link', { name: 'Sign in with GitHub' }).waitFor();
+  const took = Date.now() - at;
+  assert.ok(took > 2500 && took < 4500, `${took} ms`);
+  await breaks(null);
+  await signIn(P);
+  await ready(P);
+  await twice('Slow twice.bin');
   await laptopIs({});
   await removeAll();
   passed++;
