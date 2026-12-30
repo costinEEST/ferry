@@ -30,7 +30,8 @@ function database(name, stores) {
     const request = action(tx);
     return new Promise((resolve, reject) => {
       tx.oncomplete = () => resolve(request.result);
-      tx.onerror = tx.onabort = () => reject(tx.error || request.error);
+      // Every failure ends in an abort. Without a reason, someone aborted it or the page is closing.
+      tx.onabort = () => reject(tx.error ?? new DOMException('Aborted', 'AbortError'));
     });
   }
   return {

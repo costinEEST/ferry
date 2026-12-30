@@ -35,7 +35,7 @@ before(async () => {
   await laptop.page.locator('#status', { hasText: 'connected' }).waitFor();
 });
 after(async () => {
-  await browsers?.stop(passed < 16);
+  await browsers?.stop(passed < 17);
   await server?.stop();
 });
 
@@ -246,6 +246,10 @@ test('the copied details have no name, address, account or file in them', async 
     const keys = await db.get('kv', 'keys');
     return [await db.get('kv', 'deviceId'), keys.id, keys.code];
   });
+  // What was measured can be any number, so also the one of the account. Nothing else may be in those lines.
+  const measured = /^(Delay: (Not known|Under 1 ms|\d+ ms)|Speed: (Not known|[\d.]+ [kMG]?B\/s))$/gm;
+  assert.equal(text.match(measured)?.length, 2 * text.match(/^Last connection: /gm).length, text);
+  const words = text.replace(measured, '').split('\n').slice(1).join('\n');
   for (const secret of [
     ...ids,
     OWNER.login,
@@ -257,7 +261,7 @@ test('the copied details have no name, address, account or file in them', async 
     'candidate',
     '.local',
   ])
-    assert.ok(!text.split('\n').slice(1).join('\n').includes(secret), secret);
+    assert.ok(!words.includes(secret), secret);
   assert.doesNotMatch(text, /\d+\.\d+\.\d+\.\d+|[\da-f]{1,4}:[\da-f]{1,4}:/i);
   passed++;
 });
@@ -624,6 +628,51 @@ test('a request that ended before it left never leaves, wherever it was waiting,
     answerTest: expected('answer'),
     give: expected('answer'),
   });
+  await page.close();
+  passed++;
+});
+
+test('connections use a certificate that was made beforehand, and work without one', async () => {
+  const page = await laptop.context.newPage();
+  await page.goto(`${server.base}/constants.js`);
+  const result = await page.evaluate(async () => {
+    const made = [];
+    const { generateCertificate } = RTCPeerConnection;
+    globalThis.RTCPeerConnection = class extends RTCPeerConnection {
+      constructor(options) {
+        super(options);
+        made.push(options.certificates);
+        this.close(); // enough was seen
+      }
+    };
+    let last;
+    RTCPeerConnection.generateCertificate = async (how) => {
+      if (last === 'fail') throw new Error('Not now');
+      last = await generateCertificate.call(RTCPeerConnection, how);
+      return last;
+    };
+    const { testConnection } = await import('/transfer.js');
+    const connect = async () => {
+      const hub = Object.assign(new EventTarget(), { online: true, signal: async () => {} });
+      await testConnection({ hub, peer: 'peer', signal: new AbortController().signal }).catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      return made.at(-1);
+    };
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const first = last;
+    const results = [(await connect())[0] === first, (await connect())[0] === first];
+    const { now } = Date;
+    Date.now = () => now() + 29.5 * 86_400_000; // it is about to expire
+    results.push(await connect()); // this one goes without, and asks for a new one
+    Date.now = now;
+    const next = await connect();
+    results.push(next[0] !== first && next[0] === last);
+    Date.now = () => now() + 60 * 86_400_000;
+    last = 'fail';
+    results.push(await connect(), await connect());
+    return results.map((value) => value ?? 'none');
+  });
+  assert.deepEqual(result, [true, true, 'none', true, 'none', 'none']);
   await page.close();
   passed++;
 });

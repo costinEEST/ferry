@@ -1,20 +1,29 @@
 /* Direct device-to-device transfer over a WebRTC data channel.
    The receiver starts it, says how much it already has, and confirms what it has written to disk.
-   The sender never gets more than WINDOW bytes ahead, so neither side fills its memory. */
+   The sender never gets more than WINDOW bytes ahead, so neither side fills its memory.
+
+   Every message that is no file content is JSON:
+   - receiver: { have, check } how much is on disk, and in the first one whether it wants to compare the file
+   - sender: { end } an empty file is complete, { error } it can't be read, { print } the fingerprint of the original
+   - receiver: { same } whether what it has stored has the same fingerprint
+   - both: { busy } while they work it out, answered with { here }, so that neither of them gives up */
 
 import { readStats, sightings } from './connection.js';
 import {
+  BLOCK,
+  BUSY_EVERY,
   CHUNK,
   CONNECT_TIMEOUT,
+  DAY,
   LINGER,
   LOOK_EVERY,
-  READ,
   STALL_TIMEOUT,
   STUN_SERVERS,
   TEST_PINGS,
   TEST_TIMEOUT,
   WINDOW,
 } from './constants.js';
+import { blockLength, Fingerprint } from './fingerprint.js';
 
 /** `code` decides what happens next. `stage` says how far it came, and `seen` what the devices offered each other. */
 export class TransferError extends Error {
@@ -22,6 +31,25 @@ export class TransferError extends Error {
     super(code);
     Object.assign(this, { code, stage, seen });
   }
+}
+
+/* Each connection needs a certificate. When Chrome makes one by itself and is busy, now and then it is not ready in time
+   and the connection can't start ("no identity available"). One that the page makes beforehand, for all of them, makes
+   that much rarer, although not impossible. */
+let certificate = null;
+async function prepareCertificate() {
+  try {
+    certificate = await RTCPeerConnection.generateCertificate({ name: 'ECDSA', namedCurve: 'P-256' });
+  } catch {
+    certificate = null; // then the browser makes its own
+  }
+}
+prepareCertificate();
+/** It lasts 30 days, and a page can stay open for long. */
+function certificates() {
+  if (certificate?.expires > Date.now() + DAY) return [certificate];
+  prepareCertificate();
+  return undefined;
 }
 
 /** What both sides share: a peer connection whose set-up messages travel sealed through the hub. */
@@ -46,7 +74,7 @@ class Link {
     hub.addEventListener('ready', notice, { signal: this.#done.signal }); // it only comes after being offline
     this.peer = peer;
     this.sid = sid;
-    this.pc = new RTCPeerConnection({ iceServers: [{ urls: STUN_SERVERS }] });
+    this.pc = new RTCPeerConnection({ iceServers: [{ urls: STUN_SERVERS }], certificates: certificates() });
     this.failed = new Promise((_, reject) => {
       this.fail = (code, stage = this.#stageOf(code)) => {
         reject(new TransferError(code, { stage, seen: this.seen }));
@@ -108,6 +136,7 @@ class Link {
   /** Fail unless this is called again in time. */
   expect(ms, code) {
     clearTimeout(this.#timer);
+    if (this.#done.signal.aborted) return; // closed
     this.#timer = setTimeout(() => this.fail(code, this.opened ? 'stalled' : undefined), ms);
   }
   use(channel) {
@@ -133,13 +162,18 @@ class Link {
     if (this.onLook) this.onLook(facts, this.seen);
     return facts;
   }
-  /** It is done, although the connection stays for the last message. */
-  stopLooking() {
+  #stopListening() {
     clearInterval(this.#look);
     this.onLook = null;
+    if (this.channel) this.channel.onmessage = null;
+  }
+  /** It is done. The connection stays a moment for our last message, but what still arrives has no meaning any more. */
+  finish() {
+    this.#stopListening();
+    setTimeout(() => this.close(), LINGER);
   }
   close() {
-    this.stopLooking();
+    this.#stopListening();
     this.#done.abort();
     clearTimeout(this.#timer);
     this.hub.removeEventListener('peer:ice', this.onIce);
@@ -148,8 +182,22 @@ class Link {
   }
 }
 
-/** Fetch one file into private storage. Resolves when every byte is on disk. */
-export async function receive({ hub, peer, item, folder, storeAs, signal, onProgress, onLook }) {
+const read = (text) => {
+  try {
+    const message = JSON.parse(text);
+    if (message && typeof message === 'object') return message;
+  } catch {
+    // Not from Ferry.
+  }
+  return {};
+};
+const say = (channel, message) => {
+  if (channel.readyState === 'open') channel.send(JSON.stringify(message));
+};
+
+/** Fetch one file into private storage. Resolves when every byte is on disk. With `isChecked` it was also compared with
+    the original by then: if it is not identical, this fails with 'different'. */
+export async function receive({ hub, peer, item, folder, storeAs, isChecked, signal, onProgress, onLook, onCheck }) {
   const sid = crypto.randomUUID();
   const disk = new Worker('/disk.js', { type: 'module' });
   let link,
@@ -180,7 +228,9 @@ export async function receive({ hub, peer, item, folder, storeAs, signal, onProg
     );
     onProgress(have);
 
-    if (have < item.size || item.size === 0) {
+    // Even if all of it is here: the page can have closed before it was compared.
+    let isSame = true;
+    if (have < item.size || item.size === 0 || isChecked) {
       link = new Link(hub, peer, sid, onLook);
       const opened = link.use(link.pc.createDataChannel('file'));
       hub.addEventListener(
@@ -207,31 +257,57 @@ export async function receive({ hub, peer, item, folder, storeAs, signal, onProg
         confirmed = have;
       await guard(
         new Promise((resolve) => {
-          onDisk = ({ written }) => {
+          let mine, theirs;
+          const compare = () => {
+            if (!mine || theirs === undefined) return;
+            isSame = mine === theirs;
+            say(channel, { same: isSame });
+            resolve();
+          };
+          const finish = () => {
+            if (!isChecked) return resolve();
+            onCheck?.();
+            disk.postMessage({ check: true });
+          };
+          onDisk = ({ written, checking, print }) => {
+            if (checking) say(channel, { busy: true });
+            if (print) {
+              mine = print;
+              compare();
+            }
             if (written === undefined) return;
             onProgress(written);
             if (written - confirmed >= WINDOW / 16 || written === item.size) {
               confirmed = written;
               channel.send(JSON.stringify({ have: written }));
             }
-            if (written === item.size) resolve();
+            if (written === item.size) finish();
           };
           channel.onmessage = ({ data }) => {
             link.expect(STALL_TIMEOUT, 'lost');
             if (typeof data === 'string') {
-              const m = JSON.parse(data);
+              const m = read(data);
               if (m.error) link.fail(m.error);
-              if (m.end && item.size === 0) resolve();
+              if (m.end && item.size === 0 && !isChecked) resolve();
+              if (m.busy) say(channel, { here: true });
+              if ('print' in m && theirs === undefined) {
+                theirs = typeof m.print === 'string' ? m.print : ''; // only the right one is the same as ours
+                compare();
+              }
               return;
             }
             received += data.byteLength;
             if (received > item.size) return link.fail('changed');
             disk.postMessage({ chunk: data }, [data]);
           };
-          channel.send(JSON.stringify({ have }));
+          channel.send(JSON.stringify({ have, ...(isChecked && { check: true }) }));
+          if (isChecked && have === item.size) finish();
         }),
       );
     }
+    // Nothing more is needed from the other device, and it can hang up now. Give our last message time to reach it.
+    link?.finish();
+    link = null;
     await guard(
       new Promise((resolve) => {
         onDisk = (d) => {
@@ -240,13 +316,7 @@ export async function receive({ hub, peer, item, folder, storeAs, signal, onProg
         disk.postMessage({ close: true });
       }),
     );
-    // Give the last confirmation time to reach the sender before the connection closes.
-    if (link) {
-      const l = link;
-      link = null;
-      l.stopLooking();
-      setTimeout(() => l.close(), LINGER);
-    }
+    if (!isSame) throw new TransferError('different');
   } catch (error) {
     link?.close(); // before waiting for the disk
     // Keep what we have, so the next attempt continues from there.
@@ -268,8 +338,9 @@ export async function receive({ hub, peer, item, folder, storeAs, signal, onProg
 }
 
 /** Answer another device's request for one of our files. If reading it fails, `reopen` may give it once more, or
-    nothing. Without that the file was changed, and what the other device has of it is useless. */
-export async function give({ hub, request, file, reopen, signal, onProgress, onLook }) {
+    nothing. Without that the file was changed, and what the other device has of it is useless.
+    The other device decides whether the file is compared at the end. */
+export async function give({ hub, request, file, reopen, signal, onProgress, onLook, onCheck }) {
   const { from: peer, sid } = request;
   const { size } = file; // `file` can become nothing while confirmations still arrive
   const link = new Link(hub, peer, sid, onLook);
@@ -283,11 +354,20 @@ export async function give({ hub, request, file, reopen, signal, onProgress, onL
     const channel = await Promise.race([opened, link.failed]);
 
     let confirmed = -1,
+      print = null, // the fingerprint, if the other device asks for it
+      isSent = false,
+      isSame,
       wake = () => {};
     channel.onmessage = ({ data }) => {
       link.expect(STALL_TIMEOUT, 'lost');
-      const { have } = JSON.parse(data);
+      const { have, check, busy, same } = read(data);
+      if (busy) say(channel, { here: true });
+      if (isSent && same !== undefined) {
+        isSame ??= same === true;
+        wake();
+      }
       if (Number.isSafeInteger(have) && have >= 0 && have <= size) {
+        if (confirmed < 0 && check === true) print = new Fingerprint(size);
         confirmed = have;
         onProgress(have);
         wake();
@@ -303,34 +383,60 @@ export async function give({ hub, request, file, reopen, signal, onProgress, onL
         ]);
     };
 
-    await until(() => confirmed >= 0);
-    let sent = confirmed;
-    while (sent < size) {
-      let block;
-      for (let tries = 1; !block; tries++) {
+    const readBlock = async (index) => {
+      const start = index * BLOCK;
+      for (let tries = 1; ; tries++) {
         try {
-          block = await file.slice(sent, sent + READ).arrayBuffer();
+          const block = await file.slice(start, start + BLOCK).arrayBuffer();
+          if (block.byteLength === blockLength(size, index)) return block;
         } catch {
           file = await reopen?.(tries);
           if (file) continue;
-          const error = reopen ? 'unread' : 'changed';
-          channel.send(JSON.stringify({ error }));
-          await new Promise((r) => setTimeout(r, 300));
-          throw new TransferError(error);
         }
+        const error = reopen && !file ? 'unread' : 'changed';
+        say(channel, { error });
+        await new Promise((r) => setTimeout(r, 300));
+        throw new TransferError(error);
       }
-      for (let i = 0; i < block.byteLength; i += CHUNK) {
+    };
+
+    await until(() => confirmed >= 0);
+    let sent = confirmed;
+    while (sent < size) {
+      // The other device can have a part of the first block. It is read and hashed whole, but not sent again.
+      const index = Math.floor(sent / BLOCK);
+      const start = index * BLOCK;
+      const block = await readBlock(index);
+      const hashed = print?.add(index, block);
+      for (let i = sent - start; i < block.byteLength; i += CHUNK) {
         await until(() => sent - confirmed < WINDOW);
         if (channel.readyState !== 'open') throw new TransferError('lost');
         const part = new Uint8Array(block, i, Math.min(CHUNK, block.byteLength - i));
         channel.send(part);
         sent += part.length;
       }
+      await hashed;
     }
-    if (size === 0) channel.send(JSON.stringify({ end: true }));
+    if (size === 0 && !print) channel.send(JSON.stringify({ end: true }));
     await until(() => confirmed === size);
-    link.stopLooking();
-    setTimeout(() => link.close(), LINGER);
+    if (print) {
+      onCheck?.();
+      // What the other device already had was not read here yet.
+      let saidAt = performance.now();
+      for (let i = 0; i < print.blocks; i++) {
+        if (print.has(i)) continue;
+        await print.add(i, await readBlock(i));
+        if (channel.readyState !== 'open') throw new TransferError('lost');
+        if (performance.now() - saidAt < BUSY_EVERY) continue;
+        saidAt = performance.now();
+        say(channel, { busy: true });
+      }
+      say(channel, { print: await print.text() });
+      isSent = true;
+      await until(() => isSame !== undefined);
+      if (!isSame) throw new TransferError('different');
+    }
+    link.finish();
   } catch (error) {
     link.close();
     throw error instanceof TransferError ? error : new TransferError('lost');
@@ -416,7 +522,7 @@ export async function answerTest({ hub, request, signal }) {
     });
     await link.answer(request.sdp);
     const facts = await Promise.race([answered, link.failed]);
-    setTimeout(() => link.close(), LINGER); // the last answer is still on its way
+    link.finish(); // the last answer is still on its way
     return facts;
   } catch (error) {
     link.close();

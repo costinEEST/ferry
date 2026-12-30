@@ -160,6 +160,7 @@ test('each problem has one next step that fits what was seen', () => {
   assert.match(problemText('blocked')[1], /same Wi-Fi/);
   for (const stage of 'server silent closed lost stalled reload busy full disk changed gone unread'.split(' '))
     assert.ok(problemText(stage).every((text) => text.endsWith('.')) && !/unknown/.test(problemText(stage)[0]), stage);
+  assert.match(problemText('different')[0], /not identical to the original/);
   assert.match(problemText('something new')[0], /unknown reason/);
   const known = { stage: 'My laptop 10.0.0.1', at: 1, ago: 1 };
   const text = reportText({

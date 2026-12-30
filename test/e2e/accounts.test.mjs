@@ -16,7 +16,7 @@ before(async () => {
   browsers = startBrowsers(base);
 });
 after(async () => {
-  await browsers?.stop(passed < 7);
+  await browsers?.stop(passed < 8);
   await server?.stop();
 });
 
@@ -396,6 +396,49 @@ test('files from version 1.0 go only to the account that proves and confirms the
   assert.equal(await declined.page.evaluate(async () => (await ferry()).deviceDb.get('kv', 'legacyOwner')), undefined);
   await declined.close();
   await laptop.close();
+  passed++;
+});
+
+test('storage that fails or is interrupted always says so, with the reason', async () => {
+  const { page } = await browsers.device('storage');
+  await page.goto(`${base}/constants.js`);
+  const names = await page.evaluate(async () => {
+    const { deviceDb } = await import('/store.js');
+    const end = (action) =>
+      deviceDb
+        .transact(['shared'], 'readwrite', (tx) => action(tx.objectStore('shared'), tx))
+        .then(
+          () => 'worked',
+          (error) => error.name,
+        );
+    await deviceDb.put('shared', { id: 'here' });
+    return {
+      aborted: await end((store, tx) => {
+        const request = store.put({ id: 'aborted' });
+        tx.abort();
+        return request;
+      }),
+      // As when the page closes: the browser says so while the request has no result yet.
+      closing: await end((store, tx) => {
+        queueMicrotask(() => tx.dispatchEvent(new Event('abort')));
+        return store.put({ id: 'closing' });
+      }),
+      failed: await end((store) => store.add({ id: 'here' })),
+      // Not the last request, whose result the caller waits for.
+      earlier: await end((store) => {
+        store.add({ id: 'here' });
+        return store.put({ id: 'later' });
+      }),
+      kept: (await deviceDb.all('shared')).map(({ id }) => id).join(),
+    };
+  });
+  assert.deepEqual(names, {
+    aborted: 'AbortError',
+    closing: 'AbortError',
+    failed: 'ConstraintError',
+    earlier: 'ConstraintError',
+    kept: 'closing,here',
+  });
   passed++;
 });
 

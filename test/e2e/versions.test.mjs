@@ -77,6 +77,9 @@ test('version 1.2.0 gets texts and captions as files, and what it sends arrives 
     { name: 'Text.txt', mimeType: 'text/plain', buffer: Buffer.from('only a file') },
   ]);
   assert.equal(await download(current.page, 'a.txt'), 'from the old page');
+  const note = 'in your downloads. Not checked, the other device has an older Ferry.';
+  await current.page.locator('#arrivals .detail', { hasText: note }).waitFor();
+  assert.equal(await current.page.getByText('(checked)').count(), 0, 'what the old page got was not compared either');
   assert.equal(await current.page.locator('#arrivals li.text').count(), 0, 'a name does not make it a text');
   await old.page.locator('#sent .detail', { hasText: 'delivered to' }).waitFor();
   assert.deepEqual(browsers.problems, []);

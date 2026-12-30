@@ -11,6 +11,7 @@ import {
 import {
   ACCOUNT_CHANNEL,
   ANSWERS_TESTS,
+  CHECKS_FILES,
   CLOSE,
   LISTS_IN_PARTS,
   LOOK_EVERY,
@@ -22,6 +23,7 @@ import {
   PUSH_LOCK,
   PUSH_LOCK_TIMEOUT,
   REOPEN_AFTER,
+  SETTLE_TIMEOUT,
   SWEEP_EVERY,
   TEST_ANSWER_PAUSE,
   TEST_PAUSE,
@@ -84,11 +86,11 @@ let isChosen = false; // did the user pick the target on this page? If not, it f
 let lostTarget = ''; // name of the chosen device that was removed
 let hideWords = false; // show "Text" instead of the first words of what was sent
 let unstored = []; // files that wait for a destination and didn't fit in storage
-let outbox = []; // what we offer: { id, name, size, type, at, to: null | [ids], got: [ids], file, kind, label, batch, n, unsaved, share, storeAs }
+let outbox = []; // what we offer: { id, name, size, type, at, to: null | [ids], got: [ids], checked: [ids], file, kind, label, batch, n, unsaved, share, storeAs }
 let preparing = []; // folders on their way to the outbox: { id, name, source, to, state, count, have, total, problem, controller }
 const giving = new Map(); // `${item}:${peer}` -> bytes confirmed
 const uploads = new Set(); // an AbortController for each file being sent
-const inbox = new Map(); // `${peer}:${item}` -> { id, peer, from, item, state, have, storeAs, at, problem, text, isOpen }
+const inbox = new Map(); // `${peer}:${item}` -> { id, peer, from, item, state, have, storeAs, at, problem, text, isOpen, isChecked, isSecondTry }
 const partLists = new Map(); // peer -> a list of offers that has not arrived in full
 const running = new Map(); // inbox id -> AbortController
 
@@ -156,7 +158,7 @@ pages.onmessage = ({ data }) => {
   if (account && heard !== account.id) endSession();
 };
 
-function endSession() {
+function endSession(reason = CLOSE.accountChanged) {
   if (ended) return;
   ended = true;
   hub?.end();
@@ -167,7 +169,19 @@ function endSession() {
   outbox = [];
   shares = [];
   unstored = [];
-  for (const map of [inbox, giving, partLists, progressNodes, known, moving, notes, connectionNodes, answeredAt])
+  for (const map of [
+    inbox,
+    giving,
+    partLists,
+    offeredBy,
+    progressNodes,
+    known,
+    moving,
+    runs,
+    notes,
+    connectionNodes,
+    answeredAt,
+  ])
     map.clear();
   for (const id of [
     'connections',
@@ -189,7 +203,7 @@ function endSession() {
   $('qr').removeAttribute('src');
   $('code-panel').hidden = true;
   keepAwake(false);
-  onStopped(CLOSE.accountChanged);
+  onStopped(reason);
 }
 
 /** Ask the server who is signed in, for changes no other page told us about. No answer changes nothing. */
@@ -403,6 +417,7 @@ function onStopped(code) {
       `This page was opened for ${account.login}, who is no longer signed in here. Reload to continue.`,
       'Reload',
     ],
+    signingOut: ['Signing out…', 'This takes a moment.', 'Reload'],
   }[code];
   for (const controller of running.values()) controller.abort();
   stopPreparing();
@@ -437,7 +452,7 @@ async function startAgain() {
   if (ended) return;
   await deviceDb.remove('kv', 'pendingCode');
   hub.send({ type: 'reset' });
-  if (!$('view-app').hidden) setTimeout(() => location.reload(), 800);
+  if (!$('view-app').hidden) setTimeout(reloadPage, 800);
 }
 $('reset').onclick = $('replace').onclick = startAgain;
 
@@ -449,12 +464,14 @@ async function loadSaved() {
     else db.remove('outbox', item.id);
   }
   outbox.sort(inOutboxOrder); // newest first, as before the page closed
-  for (const entry of await db.all('inbox')) {
+  for (const { partAs, ...entry } of await db.all('inbox')) {
+    entry.storeAs ??= partAs;
     if (!isFresh(entry)) {
       forget(entry);
       continue;
     }
-    if (entry.state !== 'saved') entry.state = 'paused';
+    // What stopped halfway continues. What was wrong twice waits until someone asks for it again.
+    if (entry.state !== 'saved' && entry.state !== 'failed') entry.state = 'paused';
     inbox.set(entry.id, entry);
     if (entry.state === 'saved' && isText(entry.item)) await readText(entry);
   }
@@ -529,7 +546,7 @@ async function tryNow() {
 async function isNeeded(storeAs) {
   const records = [...(await waitingShares()), ...(await db.all('outbox')), ...(await db.all('inbox'))];
   const kept = [...records, ...inbox.values(), ...outbox, ...unstored];
-  return kept.some((thing) => thing.storeAs === storeAs);
+  return kept.some((thing) => thing.storeAs === storeAs || thing.partAs === storeAs);
 }
 /** Delete the files that nothing refers to any more. A page that is just closing can still hold an archive it was
     making, so wait for its lock first, and only then look whether the archive was finished after all. */
@@ -548,6 +565,7 @@ async function clearLeftovers() {
       }).catch(() => {});
 }
 async function forget(entry) {
+  entry.isForgotten = true;
   inbox.delete(entry.id);
   await db.remove('inbox', entry.id);
   if (entry.storeAs) await removeFile(folder, entry.storeAs);
@@ -845,9 +863,8 @@ async function onWant({ detail: request }) {
     if (isUnread(item)) return refuse('unread');
   }
   const key = `${item.id}:${request.from}`;
-  const turn = Symbol();
-  const run = { key, peer: request.from };
-  giving.set(key, { have: 0, turn });
+  const run = startRun(key, request.from);
+  giving.set(key, { have: 0 });
   const controller = new AbortController();
   uploads.add(controller);
   render();
@@ -867,28 +884,30 @@ async function onWant({ detail: request }) {
         }),
       signal: controller.signal,
       onProgress: (have) => {
-        if (giving.get(key)?.turn === turn) {
+        if (!run.isReplaced && giving.has(key)) {
           giving.get(key).have = have;
           progress(key, have, item.size);
         }
       },
       onLook: (facts, seen) => looked(run, facts, seen),
+      onCheck: () => startChecking(run, item.size),
     }).finally(() => stopped(run));
-    recordSpeed(request.from, key);
+    if (!run.isReplaced) recordSpeed(request.from, key);
   } catch (error) {
     console.info('Sending stopped:', error.code);
-    recordProblem(request.from, error);
+    if (!run.isReplaced) recordProblem(request.from, error); // or it would hide how the newer one is going
   }
   uploads.delete(controller);
-  if (giving.get(key)?.turn === turn) giving.delete(key);
+  if (!run.isReplaced) giving.delete(key);
   await sweep();
   render();
 }
 
-function onGot({ detail: { from, item: id } }) {
+function onGot({ detail: { from, item: id, same } }) {
   const item = outbox.find((i) => i.id === id);
   if (!item || item.got.includes(from)) return;
   item.got.push(from);
+  if (same === true) item.checked = [...(item.checked ?? []), from];
   if (!item.unsaved) saveItem(item).catch(() => {});
   toast(`${nameOf(from) || 'Your device'} has ${isText(item) ? 'your text' : item.name}`);
   render();
@@ -1050,6 +1069,7 @@ function renderPreparing() {
 }
 
 /* ---------- receiving ---------- */
+const offeredBy = new Map(); // device -> the IDs of the entries for all that it offers now
 function onItems({ detail }) {
   const { from, ask } = detail;
   const items = joinOffers(partLists, detail);
@@ -1057,6 +1077,7 @@ function onItems({ detail }) {
   const now = new Set();
   const added = [];
   const at = Date.now();
+  offeredBy.set(from, now);
   for (const item of readOffers(items)) {
     const id = `${from}:${item.id}`;
     now.add(id);
@@ -1067,7 +1088,7 @@ function onItems({ detail }) {
       added.push(item);
       if (isText(item)) download(news); // small, and there is nothing to decide
     } else if (entry.state === 'saved')
-      hub.signal(from, { t: 'got', item: item.id }); // they missed our confirmation
+      confirmArrival(entry); // they missed it
     else if (entry.state === 'paused') download(entry);
   }
   // Withdrawn by the sender.
@@ -1083,19 +1104,24 @@ function onItems({ detail }) {
   render();
 }
 
+/** Tell the sender that it has arrived, and whether it is the same as the original. */
+const confirmArrival = ({ peer, item, isChecked }) =>
+  hub.signal(peer, { t: 'got', item: item.id, ...(isChecked && { same: true }) });
+
 // One download at a time gives each the full speed of the connection. Texts don't wait behind a large file.
 const lines = { file: Promise.resolve(), text: Promise.resolve() };
-function download(entry) {
-  if (running.has(entry.id)) return;
+function download(entry, { isAsked = false } = {}) {
+  if (running.has(entry.id) || entry.isForgotten) return;
   const controller = new AbortController();
   running.set(entry.id, controller);
   entry.state = 'queued';
   entry.problem = null;
   entry.storeAs ??= crypto.randomUUID();
+  const isReady = isAsked ? startAfresh(entry) : true; // at once, also when others are before it in the line
   render();
   const lane = isText(entry.item) ? 'text' : 'file';
   lines[lane] = lines[lane]
-    .then(() => fetchEntry(entry, controller.signal))
+    .then(async () => (await isReady) && fetchEntry(entry, controller.signal))
     .catch((e) => console.warn(e))
     .finally(() => {
       running.delete(entry.id);
@@ -1103,34 +1129,136 @@ function download(entry) {
     });
 }
 
-async function fetchEntry(entry, signal) {
-  const PROBLEMS = {
-    lost: 'The connection kept dropping. What has arrived is kept.',
-    full: 'Not enough free space on this device.',
-    disk: "This browser couldn't save the file. Private windows don't allow it.",
-    changed: 'The file was changed or moved on the other device. Send it again.',
-    gone: 'The other device no longer offers this file.',
+const PROBLEMS = {
+  lost: 'The connection kept dropping. What has arrived is kept.',
+  full: 'Not enough free space on this device.',
+  disk: "This browser couldn't save the file. Private windows don't allow it.",
+  changed: 'The file was changed or moved on the other device. Send it again.',
+  gone: 'The other device no longer offers this file.',
+  different: 'What arrived was not identical to the original, twice. Nothing was saved. You can try again.',
+  differentOnce:
+    "What arrived was not identical to the original, and this browser couldn't store that. Nothing was saved. You can try again.",
+  unreadable:
+    "What is already here can't be read right now. Try again in a moment, or cancel and download the file again.",
+  unstored: "This browser couldn't store what Ferry has to remember about this download, so it did not start.",
+};
+/** Store what is known about it, with these `changes`. Gives whether that worked: storage can be full or broken.
+    A copy that still has to be compared is called `partAs` there. Version 1.5 doesn't compare, and would
+    take it for a good one. This way it begins again, and removes that copy. */
+async function keepEntry(entry, changes) {
+  const { file, text, isOpen, isUnread: _, isWrong, isForgotten, ...rest } = entry;
+  const own = db;
+  const record = { ...rest, ...changes };
+  if (record.mustCheck && record.state !== 'saved') {
+    record.partAs = record.storeAs;
+    delete record.storeAs;
+  }
+  for (let tries = 0; tries < 2 && !entry.isForgotten; tries++) {
+    try {
+      await own.put('inbox', record);
+      return true;
+    } catch (error) {
+      console.info('Not stored:', error);
+    }
+  }
+  return false;
+}
+const settling = new Set(); // what must not stop halfway
+function settle(step) {
+  settling.add(step);
+  return step.finally(() => settling.delete(step));
+}
+/* A copy that is not identical goes only after the record says so. If that can't be stored, the copy stays: the record
+   still names it, so after a reload it is only compared again, and not one byte of it moves again. */
+async function dropWrongCopy(entry, state, changes) {
+  const own = folder;
+  const wrong = entry.storeAs;
+  const drop = async () => {
+    const next = { have: 0, storeAs: crypto.randomUUID(), isKept: false, ...changes };
+    const problem = state === 'failed' ? PROBLEMS.different : null;
+    entry.isWrong = !(await keepEntry(entry, { ...next, state, problem }));
+    if (entry.isWrong) return false;
+    Object.assign(entry, next);
+    await removeFile(own, wrong);
+    return true;
   };
+  return settle(drop());
+}
+async function reloadPage() {
+  await Promise.race([Promise.allSettled(settling), wait(SETTLE_TIMEOUT)]);
+  location.reload();
+}
+
+/** How much of it is stored here. Gives nothing if that can't be told now: then it is not known either whether what is
+    here would count as one of the tries. */
+async function keptSize(entry) {
+  for (let tries = 1; tries <= 3 && !ended && !entry.isForgotten; tries++) {
+    try {
+      return (await storedFile(entry)).size;
+    } catch (error) {
+      if (error.name === 'NotFoundError') return 0;
+      console.info('Not readable now:', error);
+      await wait(200 * tries);
+    }
+  }
+}
+const tryAgain = (entry) => download(entry, { isAsked: true });
+/** Someone asks for it once more, so it may also be wrong once more. It is stored as paused: if the other device isn't
+    there now, it still counts after a reload. */
+async function startAfresh(entry) {
+  let isStored;
+  if (entry.isWrong) isStored = await dropWrongCopy(entry, 'paused', { isSecondTry: false, mustCheck: false });
+  else {
+    const size = await keptSize(entry);
+    if (size === undefined) {
+      Object.assign(entry, { state: 'failed', problem: PROBLEMS.unreadable });
+      return false;
+    }
+    const changes = {
+      isSecondTry: false,
+      isKept: size > 0 && size === entry.item.size, // it may be wrong already, and that is not one of the new tries
+      mustCheck: size > 0 && entry.mustCheck,
+    };
+    isStored = await keepEntry(entry, { ...changes, state: 'paused' });
+    if (isStored) Object.assign(entry, changes);
+  }
+  if (!isStored) Object.assign(entry, { state: 'failed', problem: PROBLEMS.unstored });
+  return isStored;
+}
+
+async function fetchEntry(entry, signal) {
   let tries = 0;
   while (!signal.aborted) {
     if (!hub.device(entry.peer)?.online) {
       entry.state = 'paused';
       return;
     } // onItems resumes it
+    // What was begun with a check is never finished without one: the copy that is here can be a wrong one.
+    const canCheck = (hub.device(entry.peer).protocol ?? 1) >= CHECKS_FILES;
+    if (entry.mustCheck && !canCheck) {
+      entry.state = 'paused'; // it lists its files again after a reload, and onItems continues
+      entry.problem = `${nameOf(entry.peer)} has an older Ferry now, which can’t check this file. Reload Ferry there, and it continues. Or cancel, and download it without a check.`;
+      return;
+    }
+    entry.mustCheck = canCheck;
     entry.state = 'moving';
     render();
-    const { file, text, isOpen, isUnread: _, ...saved } = entry;
-    await db.put('inbox', saved);
+    if (!(await keepEntry(entry))) {
+      Object.assign(entry, { state: 'failed', problem: PROBLEMS.unstored });
+      return;
+    }
     const before = entry.have;
-    const run = { key: entry.id, peer: entry.peer };
+    const run = startRun(entry.id, entry.peer);
     let isMoved = entry.item.size === 0; // it has nothing to move, but the other device says so
     try {
+      const isChecked = canCheck;
       await receive({
         hub,
         peer: entry.peer,
         item: entry.item,
         folder,
         storeAs: entry.storeAs,
+        isChecked,
         signal,
         onProgress: (have) => {
           isMoved ||= have > before; // or it was here already, and nobody was asked
@@ -1138,14 +1266,30 @@ async function fetchEntry(entry, signal) {
           progress(entry.id, have, entry.item.size);
         },
         onLook: (facts, seen) => looked(run, facts, seen),
+        onCheck: () => startChecking(run, entry.item.size),
       }).finally(() => stopped(run)); // at once, not after a pause before the next try
-      if (isMoved) recordSpeed(entry.peer, entry.id);
-      entry.state = 'saved';
-      await db.put('inbox', { ...saved, state: 'saved', have: entry.have });
-      hub.signal(entry.peer, { t: 'got', item: entry.item.id });
+      if (isMoved || isChecked) recordSpeed(entry.peer, entry.id);
+      let stored;
+      const finish = async () => {
+        // Read before it is called saved, so that nothing can come between that and handing it over.
+        if (!isText(entry.item)) stored = await storedFile(entry).catch(() => null);
+        if (signal.aborted) return false;
+        const isStored = await keepEntry(entry, { state: 'saved', isChecked });
+        // Cancelled or signed out meanwhile: it goes nowhere. After signing in again it is only compared once more.
+        if (signal.aborted) await keepEntry(entry, { state: 'paused' });
+        return isStored;
+      };
+      const isStored = await settle(finish());
+      if (signal.aborted || entry.isForgotten) return;
+      if (!isStored) {
+        Object.assign(entry, { state: 'failed', problem: PROBLEMS.disk }); // all of it is here, for the next try
+        return;
+      }
+      Object.assign(entry, { state: 'saved', isChecked });
+      confirmArrival(entry);
       if (isText(entry.item)) return readText(entry);
       render();
-      return save(entry);
+      return stored ? handOver(named(stored, entry.item)) : save(entry); // that tells what is wrong with it
     } catch (error) {
       recordProblem(entry.peer, error);
       if (error.code === 'cancelled') return;
@@ -1153,6 +1297,20 @@ async function fetchEntry(entry, signal) {
         entry.state = 'paused'; // it lists the file again when it can read it, and onItems continues
         entry.problem = `${nameOf(entry.peer) || 'The other device'} can’t read this file right now. What has arrived is kept, and it continues by itself.`;
         return;
+      }
+      if (error.code === 'different') {
+        if (entry.isForgotten) return;
+        // Once more from the start, by itself. That is stored first, so that a lost connection or a reload at any
+        // moment doesn't make it go on for ever. It also has to be finished when the user signs out meanwhile.
+        const isLast = entry.isSecondTry;
+        const isStored = await dropWrongCopy(entry, isLast ? 'failed' : 'moving', { isSecondTry: !entry.isKept });
+        if (isLast || !isStored) {
+          Object.assign(entry, { state: 'failed', problem: isLast ? PROBLEMS.different : PROBLEMS.differentOnce });
+          return;
+        }
+        if (ended || signal.aborted) return;
+        toast(`${isText(entry.item) ? 'A text' : entry.item.name} did not arrive as it was. Ferry gets it once more.`);
+        continue;
       }
       if (error.code !== 'lost' && error.code !== 'blocked') {
         entry.state = 'failed';
@@ -1223,12 +1381,13 @@ function handOver(file) {
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 10 * 60_000);
 }
+const named = (stored, { name, type }) => new File([stored], name, { type: type || 'application/octet-stream' });
 /** Hand the finished file to the browser's normal downloads. */
 async function save(entry) {
   try {
     const stored = await storedFile(entry);
-    if (ended) return;
-    handOver(new File([stored], entry.item.name, { type: entry.item.type || 'application/octet-stream' }));
+    if (ended || entry.isForgotten) return;
+    handOver(named(stored, entry.item));
     if (entry.isUnread) {
       entry.isUnread = false;
       render();
@@ -1248,12 +1407,18 @@ async function save(entry) {
 
 function cancel(entry) {
   const wasOffered = hub.device(entry.peer)?.online && entry.state !== 'saved';
+  // At once, so that it also counts if the page closes now. The file goes when the disk worker has let go of it.
+  entry.isForgotten = true;
   running.get(entry.id)?.abort();
   const { id, peer, from, item } = entry;
+  db.remove('inbox', id).catch((error) => console.info('Not removed:', error));
   setTimeout(
     () =>
+      inbox.get(id) === entry && // or the other device has withdrawn it meanwhile
       forget(entry).then(() => {
-        if (wasOffered && !ended) inbox.set(id, { id, peer, from, item, state: 'offered', have: 0, at: Date.now() });
+        // Removing it can take a while. Meanwhile it can be withdrawn, or be here again from a new list.
+        if (wasOffered && !ended && offeredBy.get(peer)?.has(id) && !inbox.has(id))
+          inbox.set(id, { id, peer, from, item, state: 'offered', have: 0, at: Date.now() });
         render();
       }),
     300,
@@ -1264,7 +1429,19 @@ function cancel(entry) {
    Only in the memory of this page. It is never sent anywhere, and gone when the page closes or the user signs out. */
 const known = new Map(); // device -> { way, transport, delay, speed, seen, at, stage, isTest, isCancelled }
 const moving = new Set(); // { key, peer, way } of each transfer that is connected right now
-const wayOf = (key) => [...moving].findLast((run) => run.key === key)?.way;
+/* A transfer can still be ending when the next one of the same file to the same device begins. From then on only the
+   new one counts for what the page shows. */
+const runs = new Map(); // key -> the newest { key, peer, way, isChecking, isReplaced }
+function startRun(key, peer) {
+  const run = { key, peer };
+  const old = runs.get(key);
+  if (old) {
+    old.isReplaced = true;
+    if (moving.delete(old)) renderConnections();
+  }
+  runs.set(key, run);
+  return run;
+}
 const isMovingWith = (peer) => [...moving].some((run) => run.peer === peer);
 const notes = new Map(); // device -> why it could not be tested: 'reload' or 'busy'. That is no result.
 /** Keep what is new about a device. Without a `stage` it worked. */
@@ -1281,7 +1458,7 @@ function recordProblem(peer, { code, stage, seen }) {
 /** While something moves: what the browser says about the connection. Each `run` has to end with stopped(run). */
 function looked(run, facts, seen) {
   const { key, peer } = run;
-  if (ended || !hub.device(peer)) return;
+  if (ended || run.isReplaced || !hub.device(peer)) return;
   run.way = facts.way;
   moving.add(run);
   known.set(peer, { ...known.get(peer), ...facts, seen });
@@ -1289,8 +1466,14 @@ function looked(run, facts, seen) {
   if (node?.last) progress(key, ...node.last); // the speed has to fall when nothing comes any more
   renderConnections();
 }
+/** Everything has arrived, and is only being compared now. */
+function startChecking(run, size) {
+  run.isChecking = true;
+  if (!run.isReplaced) progress(run.key, size, size);
+}
 /** However it ended. Another transfer with the same device may still run. */
 function stopped(run) {
+  if (!run.isReplaced) runs.delete(run.key);
   if (moving.delete(run)) renderConnections();
 }
 /** It went well. A small file is gone too fast to have a speed, so the one before stays. */
@@ -1461,13 +1644,22 @@ function progress(key, have, size) {
   node.line.style.width = `${part * 100}%`;
   node.boat.style.left = `calc((100% - 30px) * ${part})`;
   node.route.setAttribute('aria-valuenow', Math.round(part * 100));
+  if (runs.get(key)?.isChecking) {
+    // An empty file has a full bar here too.
+    node.line.style.width = '100%';
+    node.boat.style.left = 'calc(100% - 30px)';
+    node.route.setAttribute('aria-valuenow', 100);
+    node.route.setAttribute('aria-valuetext', 'Checking');
+    setText(node.text, 'Checking…');
+    return setText(node.pace, '');
+  }
   node.text.textContent = `${formatSize(have)} of ${formatSize(size)}`;
   const { speed, left } = node.meter.read(have, size);
   const { meter } = node;
   if (speed !== null) meter.speed = speed;
   // This runs for every piece that arrives. Nobody can read a number that changes so often.
   if (!(performance.now() - meter.shownAt < LOOK_EVERY * 0.9)) {
-    meter.text = transferText({ way: wayOf(key), speed, left });
+    meter.text = transferText({ way: runs.get(key)?.way, speed, left });
     meter.shownAt = performance.now();
   }
   setText(node.pace, meter.text);
@@ -1548,7 +1740,9 @@ function render() {
   $('sent').replaceChildren(
     ...outbox.map((item, i) => {
       const moving = others.filter((d) => giving.has(`${item.id}:${d.id}`));
-      const got = item.got.map((id) => nameOf(id) || 'a removed device');
+      const got = item.got.map(
+        (id) => (nameOf(id) || 'a removed device') + (item.checked?.includes(id) && !isText(item) ? ' (checked)' : ''),
+      );
       const waiting = targetsOf(item).filter((id) => !item.got.includes(id) && !moving.some((m) => m.id === id));
       const text = h('span', {});
       const parts = [isText(item) ? 'Text' : formatSize(item.size)];
@@ -1602,7 +1796,9 @@ function render() {
     : 'Add your phone or tablet first: open Devices, then Show pairing code.';
   const offered = entries.filter((e) => e.state === 'offered' && hub.device(e.peer)?.online);
   $('download-all').hidden = offered.length < 2;
-  $('download-all').onclick = () => offered.forEach(download);
+  $('download-all').onclick = () => {
+    for (const entry of offered) download(entry);
+  };
   $('arrivals').replaceChildren(
     ...entries.map((entry, i) => {
       const { item, state } = entry;
@@ -1643,7 +1839,7 @@ function render() {
       if (state === 'failed') {
         text.textContent = entry.problem;
         text.classList.add('problem');
-        buttons = [main('Try again', () => download(entry)), plain('Cancel', () => cancel(entry))];
+        buttons = [main('Try again', () => tryAgain(entry)), plain('Cancel', () => cancel(entry))];
       }
       if (state === 'saved') {
         const clear = plain('Clear', () => forget(entry).then(render));
@@ -1652,7 +1848,13 @@ function render() {
           text.classList.add('problem');
           buttons = [main('Try again', () => (isText(item) ? tryNow() : save(entry))), clear];
         } else {
-          text.textContent = `${facts}, in your downloads`;
+          const check =
+            entry.isChecked === undefined // from before version 1.6
+              ? ''
+              : entry.isChecked
+                ? '. Identical to the original.'
+                : '. Not checked, the other device has an older Ferry.';
+          text.textContent = `${facts}, in your downloads${check}`;
           buttons = [plain('Save again', () => save(entry)), clear];
         }
       }
@@ -1853,10 +2055,10 @@ $('logout').onclick = async () => {
   if (ended) return;
   if (response?.status === 409) return endSession(); // another account is signed in, and stays so
   if (!response?.ok) return toast('Could not sign out. Check your internet connection and try again.');
-  await deviceDb.removeIf('kv', 'account', account.id);
-  if (ended) return;
+  endSession('signingOut'); // at once: from here on this page may not send or receive anything for the account
   pages.postMessage(null);
-  location.reload();
+  settle(deviceDb.removeIf('kv', 'account', account.id)).catch(console.warn); // together with the rest, or it takes twice as long
+  reloadPage();
 };
 
 /* ---------- notifications and install ---------- */
