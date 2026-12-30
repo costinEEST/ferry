@@ -12,6 +12,7 @@
   const view = document.getElementById('view-loading');
   const status = document.getElementById('status');
   let hasStarted = false;
+  let hasGivenUp = false; // the button is there, or Ferry itself said that it couldn't start
   let hasFailed = false; // a script could not be loaded, or doesn't fit
   let isRepairing = false;
 
@@ -23,6 +24,7 @@
     view.className = 'gate';
     view.replaceChildren(text);
     if (!withButton) return;
+    hasGivenUp = true; // from here on only a page that shows something else counts as working
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'button';
@@ -33,7 +35,7 @@
 
   /** Also true for the app.js of a version that doesn't know this script: it works, and shows something else by now, or
       says in the header why it waits. Such a page is never reloaded, as someone can be writing in it. */
-  const isWorking = () => hasStarted || view.hidden || status.textContent !== '';
+  const isWorking = () => view.hidden || (!hasGivenUp && (hasStarted || status.textContent !== ''));
 
   /** Without this memory nothing is repaired unasked, or it could go on for ever. */
   function repairsBefore() {
@@ -111,7 +113,9 @@
   }
 
   function fail() {
-    if (isRepairing || view.hidden) return;
+    if (view.hidden) return;
+    hasGivenUp = true;
+    if (isRepairing) return; // it goes on, and reloads
     say('Ferry couldn’t start. This can happen just after an update. Try again in a minute.', true);
   }
   globalThis.ferryStart = {
@@ -131,7 +135,7 @@
   );
   // This comes when every script has run or failed, however long loading them takes.
   addEventListener('load', () => {
-    if (isWorking()) return;
+    if (hasStarted || isWorking()) return; // if the start itself failed, the files are right, and the message is there
     const before = repairsBefore();
     if (!navigator.onLine || before >= PAUSES.length || !remember(before + 1)) return fail();
     repair(hasFailed ? PAUSES[before] : Math.max(PAUSES[before], UNSURE_PAUSE));

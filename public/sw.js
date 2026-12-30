@@ -6,13 +6,13 @@ import { toBase64Url } from './utils.js';
 
 /* `npm run stamp` writes the name and the fingerprints. The name comes from all fingerprints together, so each set of
    files has a cache of its own, and an update that fails can't change the files of the version before it. */
-const CACHE = 'ferry-kZb8UbBRgs0Sza59';
+const CACHE = 'ferry-FxSa0t90n1z2g98n';
 /** What the page needs offline, with the fingerprint of each file. */
 const SHELL = {
   '/': 'NL84mNO58dCMtqfTR7hLOibTacHVjhOEaD2UJs-kZJ8',
   '/style.css': 'UStj6aUkmIG39Su9c7pQ70150ND_P4vRkmJ-hUynYMc',
-  '/repair.js': 'PY58CYLoRrzrAwovxvzvxJOjWcCMcq6xJZahRb8iRGE',
-  '/app.js': 'kqa7uRWYh9EjwLpXc9YDh5PGbNaklEyJ3jaAe4MPxsc',
+  '/repair.js': 'Qf1r3xvjGdrTL_LETlp42t7SOn6R50B4alEqO0SweDw',
+  '/app.js': 'l2L5u2otqcSm5qXbMiRNWeGMje8epKW0gUAtI_8OBWc',
   '/constants.js': 'ZQjBQVfuB9N78r96OnSZWJPW_8HSjaM7rXATSxXCe7A',
   '/crypto.js': 'dVrEevJQ0aFg_m-JR2sf-GQ5ajXdirpxC7BIUlR6K0g',
   '/queue.js': 'D0UnD8s4vps0N7nWWFaK9TvcA7EycsJZ-hYuIkr2q-8',

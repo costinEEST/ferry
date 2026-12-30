@@ -2376,5 +2376,7 @@ $('text-form').onsubmit = async (event) => {
 globalThis.ferryStart?.done(); // for repair.js: every script is here, and they fit together
 start().catch((error) => {
   console.error('Start', error);
-  if (!ended) globalThis.ferryStart?.fail();
+  if (ended) return;
+  if ($('view-loading').hidden) toast('Something went wrong while Ferry was opening. Reload the page.');
+  else globalThis.ferryStart?.fail();
 });

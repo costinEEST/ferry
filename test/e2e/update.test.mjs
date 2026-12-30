@@ -14,7 +14,7 @@ const constants161 = readFileSync(new URL('constants.js', OLD), 'utf8');
 /** As in 1.6.0: without what 1.6.1's store.js needs. */
 const STALE = constants161.replace(/^export const REMOVE_\w+ = .*\n/gm, '');
 const SW = new URL('../../public/sw.js', import.meta.url);
-const TESTS = 12;
+const TESTS = 13;
 let server, edge, browsers;
 let passed = 0;
 before(async () => {
@@ -229,18 +229,63 @@ test('only files that belong together are kept for offline use, and Ferry opens 
   passed++;
 });
 
-test('an error while starting is shown instead of an empty page', async () => {
+test('an error while starting is shown instead of an empty page, and Try again always does something', async () => {
   const { page, context, close } = await visitor('no storage');
   await context.addInitScript(() => {
+    if (localStorage.isFine) return;
+    if (localStorage.saysWhy)
+      addEventListener('DOMContentLoaded', () => {
+        document.getElementById('status').textContent = 'Something was said before the error';
+      });
     IDBFactory.prototype.open = () => {
       throw new DOMException('Not allowed', 'SecurityError');
     };
   });
+  const message = problem(page).filter({ hasText: 'couldn’t start' });
+  const again = page.getByRole('button', { name: 'Try again' });
+  await page.goto(edge.base);
+  await message.waitFor();
+  await page.waitForTimeout(1500);
+  assert.equal(edge.visits, 1, 'all files fit together, so there is nothing to repair unasked');
+  for (const visits of [2, 3, 4]) {
+    if (visits === 3) await page.evaluate(() => Object.assign(localStorage, { saysWhy: 1 }));
+    await Promise.all([page.waitForEvent('load'), again.click()]);
+    await message.waitFor();
+    assert.equal(edge.visits, visits);
+  }
+  await page.evaluate(() => Object.assign(localStorage, { isFine: 1 }));
+  await again.click();
+  await welcome(page);
+  assert.equal(edge.visits, 5);
+  await close();
+  passed++;
+});
+
+test('Try again works each time without a connection, and without a memory for this tab', async () => {
+  const { page, context, close } = await visitor('button');
+  await context.addInitScript(() => {
+    Object.defineProperty(globalThis, 'sessionStorage', {
+      get() {
+        throw new DOMException('Blocked', 'SecurityError');
+      },
+    });
+  });
+  edge.stale = { '/constants.js': { body: STALE, times: 1 } };
   await page.goto(edge.base);
   await problem(page).filter({ hasText: 'couldn’t start' }).waitFor();
-  await page.getByRole('button', { name: 'Try again' }).waitFor();
-  await page.waitForTimeout(1500);
-  assert.equal(edge.visits, 1, 'all files fit together, so there is nothing to repair');
+  assert.equal(edge.visits, 1, 'without a memory nothing is repaired unasked');
+  edge.isDown = true;
+  for (let i = 0; i < 3; i++) {
+    const old = await problem(page).elementHandle();
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await page.waitForFunction((old) => !old.isConnected, old);
+    await problem(page).filter({ hasText: 'couldn’t load' }).waitFor();
+  }
+  assert.equal(edge.visits, 1);
+  edge.isDown = false;
+  await page.getByRole('button', { name: 'Try again' }).click();
+  await welcome(page);
+  assert.equal(edge.visits, 2);
   await close();
   passed++;
 });
