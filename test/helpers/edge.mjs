@@ -22,7 +22,7 @@ export async function startEdge(server, oldFiles) {
     const { pathname } = new URL(q.url, 'http://x');
     if (edge.isDown) return q.socket.destroy();
     if (pathname === '/' && q.headers.accept?.includes('text/html')) edge.visits++; // also through a service worker
-    if (edge.delay[pathname]) await new Promise((resolve) => setTimeout(resolve, edge.delay[pathname]));
+    if (edge.delay[pathname]) await new Promise((resolve) => setTimeout(resolve, edge.delay[pathname]).unref());
     const name = pathname === '/' ? 'index.html' : pathname.slice(1);
     const file = new URL(name, oldFiles);
     const stale = edge.stale[pathname];

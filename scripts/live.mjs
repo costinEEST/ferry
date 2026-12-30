@@ -1,19 +1,20 @@
 // After a deploy, parts of Cloudflare can give out old files for a moment. Wait until the site has every file of
 // public/, several times in a row. It only knows what the network gives to this computer.
-import { readdirSync, readFileSync } from 'node:fs';
-import { relative } from 'node:path';
+import { readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { join, relative, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const ROOT = new URL('../public/', import.meta.url);
+const ROOT = fileURLToPath(new URL('../public/', import.meta.url)); // a path, as the folder's name can have spaces
 const list = () =>
   readdirSync(ROOT, { recursive: true, withFileTypes: true })
     .filter((entry) => entry.isFile() && !entry.name.startsWith('.') && entry.name !== '_headers')
-    .map((entry) => relative(ROOT.pathname, `${entry.parentPath}/${entry.name}`));
+    .map((entry) => relative(ROOT, join(entry.parentPath, entry.name)));
 
 async function isLive(site, name) {
   try {
-    const url = new URL(name === 'index.html' ? '' : name, site);
+    const url = new URL(name === 'index.html' ? '/' : `/${name.split(sep).map(encodeURIComponent).join('/')}`, site);
     const response = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(10_000) });
-    return response.ok && readFileSync(new URL(name, ROOT)).equals(Buffer.from(await response.arrayBuffer()));
+    return response.ok && readFileSync(join(ROOT, name)).equals(Buffer.from(await response.arrayBuffer()));
   } catch {
     return false;
   }
@@ -33,7 +34,7 @@ export async function waitUntilLive(site, { rounds = 4, pause = 5000, limit = 12
   }
 }
 
-if (process.argv[1] === import.meta.filename) {
+if (process.argv[1] && realpathSync(process.argv[1]) === import.meta.filename) {
   const site = process.argv[2] ?? process.env.FERRY_URL ?? 'https://ferry.costineest.workers.dev';
   console.log(`Comparing ${site} with public/…`);
   const missing = await waitUntilLive(site);

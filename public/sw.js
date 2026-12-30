@@ -4,12 +4,14 @@ import { deviceDb, openAccount, shareChoice } from './store.js';
 import { describeNews, joinShared, textToSend } from './text.js';
 import { toBase64Url } from './utils.js';
 
-const CACHE = 'ferry-v8';
-/** What the page needs offline, with the fingerprint of each file. `npm run stamp` writes these. */
+/* `npm run stamp` writes the name and the fingerprints. The name comes from all fingerprints together, so each set of
+   files has a cache of its own, and an update that fails can't change the files of the version before it. */
+const CACHE = 'ferry-kZb8UbBRgs0Sza59';
+/** What the page needs offline, with the fingerprint of each file. */
 const SHELL = {
   '/': 'NL84mNO58dCMtqfTR7hLOibTacHVjhOEaD2UJs-kZJ8',
   '/style.css': 'UStj6aUkmIG39Su9c7pQ70150ND_P4vRkmJ-hUynYMc',
-  '/repair.js': 'VuKYV2Nhz--Z0bjSMOqJ5-VgfThNPg0EAO5FzhGQWKQ',
+  '/repair.js': 'PY58CYLoRrzrAwovxvzvxJOjWcCMcq6xJZahRb8iRGE',
   '/app.js': 'kqa7uRWYh9EjwLpXc9YDh5PGbNaklEyJ3jaAe4MPxsc',
   '/constants.js': 'ZQjBQVfuB9N78r96OnSZWJPW_8HSjaM7rXATSxXCe7A',
   '/crypto.js': 'dVrEevJQ0aFg_m-JR2sf-GQ5ajXdirpxC7BIUlR6K0g',
@@ -45,8 +47,14 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     (async () => {
       const files = await Promise.all(Object.keys(SHELL).map(rightFile));
+      const wasThere = await caches.has(CACHE); // the same files, and maybe in use
       const cache = await caches.open(CACHE);
-      await Promise.all(files.map(([path, response]) => cache.put(path, response)));
+      const results = await Promise.allSettled(files.map(([path, response]) => cache.put(path, response)));
+      const failed = results.find((result) => result.status === 'rejected');
+      if (failed) {
+        if (!wasThere) await caches.delete(CACHE);
+        throw failed.reason;
+      }
       await self.skipWaiting();
     })(),
   );
@@ -54,7 +62,10 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     (async () => {
-      for (const name of await caches.keys()) if (name !== CACHE) await caches.delete(name);
+      // A newer one that is just being installed cleans up itself, and its files must stay.
+      const { installing, waiting } = self.registration;
+      if (!installing && !waiting)
+        for (const name of await caches.keys()) if (name !== CACHE) await caches.delete(name);
       await self.clients.claim();
     })(),
   );

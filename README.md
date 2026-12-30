@@ -215,7 +215,7 @@ sequenceDiagram
 7. **Text.** A text travels like a small file called `Text.txt`, over the same direct connection. The other device fetches it by itself and shows it. The words never go through the hub.
 8. **Notifications.** The Worker sends a standard Web Push message. The file name in it is encrypted with your pairing key, so the push service can't read it. For a text it only says "Text from Laptop", never what is in it.
 9. **Share menu.** Android gives the shared file to Ferry's service worker, which keeps it on the phone until the page has offered it. The file isn't uploaded.
-10. **Updates.** Just after a deploy, Cloudflare can give out some old files next to new ones, and such a mix may not start. So browsers don't cache Ferry's own files, and a small script that runs first gets all of them again when Ferry can't start: twice at most, then it says so. For offline use, the service worker keeps a complete set only if every file has the fingerprint that belongs to its version.
+10. **Updates.** Just after a deploy, Cloudflare can give out some old files next to new ones, and such a mix may not start. So browsers don't cache Ferry's own files, and a small script that runs first gets all of them again when Ferry can't start: twice at most, then it says so. For offline use, the service worker keeps a complete set only if every file has the fingerprint that belongs to its version. Each set has its own place, so an update that fails leaves the set before it as it was. A page that works is never reloaded by this.
 
 **Accounts are kept apart.** Everything Ferry stores in a browser belongs to one GitHub account: files, pairing keys and device ID are in a separate database and folder for each. If someone else signs in on the same browser, they start empty, and a page left open for the first account disconnects.
 
@@ -361,7 +361,7 @@ If you change a secret this way, update your password manager copy too. The `SES
 npm run dev        # http://localhost:8787
 npm run lint       # check code style and common mistakes with Biome
 npm run lint:fix   # the same, and fix what can be fixed
-npm run stamp      # after changing a file in public: write its new fingerprint into public/sw.js
+npm run stamp      # after changing a file in public: write the new fingerprints into public/sw.js
 npm run check      # lint, then every test
 ```
 

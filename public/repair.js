@@ -3,11 +3,16 @@
 // It gets all files again and reloads. If that doesn't help, it says so. It never touches what Ferry stored.
 (() => {
   const KEY = 'ferry-repair'; // in sessionStorage: how often this page was repaired already
+  const UNSURE_PAUSE = 10_000; // no script failed, so an older version may only be slow
   const PAUSES = [1000, 20_000]; // before the first and the second repair. The network can be behind for up to a minute
   const FORGET_AFTER = 10 * 60_000;
   const SLOW_AFTER = 15_000;
+  const FILE_LIMIT = 30_000; // for getting one file
+  const ALL_LIMIT = 75_000; // and for all of them
   const view = document.getElementById('view-loading');
+  const status = document.getElementById('status');
   let hasStarted = false;
+  let hasFailed = false; // a script could not be loaded, or doesn't fit
   let isRepairing = false;
 
   const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -25,6 +30,10 @@
     button.onclick = () => repair(0);
     view.append(button);
   }
+
+  /** Also true for the app.js of a version that doesn't know this script: it works, and shows something else by now, or
+      says in the header why it waits. Such a page is never reloaded, as someone can be writing in it. */
+  const isWorking = () => hasStarted || view.hidden || status.textContent !== '';
 
   /** Without this memory nothing is repaired unasked, or it could go on for ever. */
   function repairsBefore() {
@@ -58,21 +67,47 @@
     const own = paths.map((url) => url.pathname).filter((path) => !/^\/(api|auth|vendor|icons)\//.test(path));
     return [...new Set(['/', '/sw.js', ...own])];
   }
-  async function repair(ms) {
-    if (isRepairing) return;
-    isRepairing = true;
-    say('Getting the newest Ferry…');
-    await pause(ms);
-    try {
-      // Past the browser's own copies, which this also replaces.
-      for (const path of await files()) await (await fetch(path, { cache: 'reload' })).arrayBuffer();
-    } catch {
-      isRepairing = false;
-      return say('Ferry couldn’t load. Check the internet connection, then try again.', true);
+  function within(ms, work) {
+    let timer;
+    const late = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('No answer in time')), ms);
+    });
+    return Promise.race([work, late]).finally(() => clearTimeout(timer));
+  }
+  /** Past the browser's own copies, which this also replaces. */
+  const get = async (path, signal) => (await fetch(path, { cache: 'reload', signal })).arrayBuffer();
+  async function getAll(signal) {
+    for (const path of await files()) {
+      if (isWorking() || signal.aborted) return;
+      await within(FILE_LIMIT, get(path, signal));
     }
-    const registration = await Promise.resolve(navigator.serviceWorker?.getRegistration()).catch(() => {});
+    const registration = await navigator.serviceWorker?.getRegistration();
     registration?.update().catch(() => {});
-    location.reload();
+  }
+  async function repair(ms) {
+    if (isRepairing || isWorking()) return;
+    isRepairing = true;
+    const words = 'Getting the newest Ferry…';
+    if (hasFailed) say(words);
+    await pause(ms);
+    const stop = new AbortController();
+    let problem;
+    try {
+      if (!isWorking()) {
+        say(words);
+        await within(ALL_LIMIT, getAll(stop.signal));
+      }
+    } catch (error) {
+      console.warn('Repair', error);
+      problem = 'Ferry couldn’t load. Check the internet connection, then try again.';
+      stop.abort();
+    }
+    // It can have started meanwhile, only slowly.
+    if (!isWorking() && !problem) return location.reload();
+    isRepairing = false;
+    if (!isWorking()) return say(problem, true);
+    view.replaceChildren();
+    remember(0);
   }
 
   function fail() {
@@ -87,15 +122,21 @@
     },
     fail,
   };
+  addEventListener(
+    'error',
+    () => {
+      hasFailed = true;
+    },
+    true, // also for a script that can't be loaded
+  );
   // This comes when every script has run or failed, however long loading them takes.
   addEventListener('load', () => {
-    if (hasStarted) return;
+    if (isWorking()) return;
     const before = repairsBefore();
     if (!navigator.onLine || before >= PAUSES.length || !remember(before + 1)) return fail();
-    repair(PAUSES[before]);
+    repair(hasFailed ? PAUSES[before] : Math.max(PAUSES[before], UNSURE_PAUSE));
   });
   setTimeout(() => {
-    if (!view.hidden && !view.firstChild && !document.getElementById('status').textContent)
-      say('Ferry is still loading…');
+    if (!view.hidden && !view.firstChild && !status.textContent) say('Ferry is still loading…');
   }, SLOW_AFTER);
 })();

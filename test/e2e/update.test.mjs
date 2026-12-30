@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { after, before, test } from 'node:test';
+import { stamped } from '../../scripts/stamp.mjs';
 import { ready, signIn, startBrowsers } from '../helpers/browser.mjs';
 import { startEdge } from '../helpers/edge.mjs';
 import { startServer } from '../helpers/server.mjs';
@@ -12,7 +13,8 @@ const OLD = new URL('../fixtures/v1.6.1/', import.meta.url);
 const constants161 = readFileSync(new URL('constants.js', OLD), 'utf8');
 /** As in 1.6.0: without what 1.6.1's store.js needs. */
 const STALE = constants161.replace(/^export const REMOVE_\w+ = .*\n/gm, '');
-const TESTS = 7;
+const SW = new URL('../../public/sw.js', import.meta.url);
+const TESTS = 12;
 let server, edge, browsers;
 let passed = 0;
 before(async () => {
@@ -32,7 +34,10 @@ async function visitor(name, { signsIn = false } = {}) {
   const it = await browsers.device(name);
   await it.context.addInitScript(() => {
     const { setTimeout } = globalThis;
-    globalThis.setTimeout = (f, ms, ...more) => setTimeout(f, ms === 20_000 ? 500 : ms, ...more);
+    globalThis.setTimeout = (f, ms, ...more) => {
+      if (ms >= 1000) localStorage.pauses = `${localStorage.pauses ?? ''} ${ms}`;
+      return setTimeout(f, { 10000: 1000, 20000: 500, 30000: 1500 }[ms] ?? ms, ...more);
+    };
   });
   if (!signsIn) await useCache(it.context);
   return it;
@@ -166,6 +171,8 @@ test('when repairing does not help, the page says so and stops trying', async ()
     .waitFor();
   await page.waitForTimeout(2500);
   assert.equal(edge.visits, 3, 'the visit and two repairs');
+  const pauses = (await page.evaluate(() => localStorage.pauses)).split(' ');
+  assert.ok(pauses.includes('1000') && pauses.includes('20000') && !pauses.includes('10000'), 'something had failed');
   await page.reload();
   await problem(page).waitFor();
   await page.waitForTimeout(1500);
@@ -234,6 +241,136 @@ test('an error while starting is shown instead of an empty page', async () => {
   await page.getByRole('button', { name: 'Try again' }).waitFor();
   await page.waitForTimeout(1500);
   assert.equal(edge.visits, 1, 'all files fit together, so there is nothing to repair');
+  await close();
+  passed++;
+});
+
+test('a page that works with an older app.js is left alone, with what is being written in it', async () => {
+  const { page, context, close } = await visitor('older app', { signsIn: true });
+  server.outside.github = { id: 500, login: 'writer' }; // the first device of its account, so there is nothing to pair
+  await page.goto(edge.base);
+  await signIn(page);
+  await page.waitForURL(`${edge.base}/`);
+  await ready(page);
+  await useCache(context);
+  // It doesn't tell repair.js that it has started.
+  const app = readFileSync(new URL('app.js', OLD));
+  Object.assign(edge, { visits: 0, stale: { '/app.js': { body: app, times: Number.POSITIVE_INFINITY } } });
+  await page.reload();
+  await page.getByRole('button', { name: 'Send text or a link' }).click();
+  await page.locator('#text').fill('A draft');
+  await page.waitForTimeout(3000);
+  assert.equal(edge.visits, 1);
+  assert.equal(await page.locator('#text').inputValue(), 'A draft');
+  await close();
+  passed++;
+});
+
+for (const [when, delay] of [
+  ['before its repair begins', { '/api/me': 500 }],
+  // Then the repair is waiting for this file when the page is there.
+  ['while it is being repaired', { '/api/me': 1800, '/sw.js': 3000 }],
+])
+  test(`a page of an older app.js that starts ${when} is left alone too`, async () => {
+    const { page, close } = await visitor(when);
+    edge.stale = { '/app.js': { body: readFileSync(new URL('app.js', OLD)), times: Number.POSITIVE_INFINITY } };
+    edge.delay = delay;
+    await page.goto(edge.base);
+    if (delay['/sw.js']) await page.locator('#view-loading', { hasText: 'Getting the newest Ferry' }).waitFor();
+    await welcome(page);
+    await page.waitForTimeout(3500);
+    assert.equal(edge.visits, 1);
+    assert.equal(await page.locator('#view-loading').textContent(), '');
+    assert.equal(await page.evaluate(() => sessionStorage.length), 0);
+    await close();
+    passed++;
+  });
+
+test('a repair that gets no answer ends, and can be started again', async () => {
+  const { page, close } = await visitor('no answer');
+  edge.stale = { '/constants.js': { body: STALE, times: 1 } };
+  edge.delay = { '/sw.js': 6000 }; // only the repair asks for it, as no other script runs
+  await page.goto(edge.base);
+  await problem(page).filter({ hasText: 'couldn’t load. Check the internet connection' }).waitFor();
+  await page.waitForTimeout(6000);
+  assert.equal(edge.visits, 1, 'an answer that comes too late reloads nothing');
+  edge.delay = {};
+  await page.getByRole('button', { name: 'Try again' }).click();
+  await welcome(page);
+  assert.equal(edge.visits, 2);
+  await close();
+  passed++;
+});
+
+test('an update that can not be stored changes nothing in the files of the version before it', async () => {
+  const { page, close } = await visitor('full');
+  await page.goto(edge.base);
+  await welcome(page);
+  await page.evaluate(() => navigator.serviceWorker.ready);
+  const kept = () =>
+    page.evaluate(async () => {
+      const [name, ...more] = await caches.keys();
+      const cache = await caches.open(name);
+      const files = {};
+      for (const request of await cache.keys()) {
+        const hash = await crypto.subtle.digest('SHA-256', await (await cache.match(request)).arrayBuffer());
+        files[new URL(request.url).pathname] = [...new Uint8Array(hash)].join();
+      }
+      return { name, more, files };
+    });
+  const before = await kept();
+  assert.deepEqual(before.more, []);
+  assert.ok(Object.keys(before.files).length > 20);
+
+  // The next version: another style.css, and a service worker that knows it. One of its files can't be stored.
+  const file = (path) => readFileSync(new URL(`../../public${path === '/' ? '/index.html' : path}`, import.meta.url));
+  const style = `${file('/style.css')}/* next */`;
+  const next = stamped((path) => (path === '/style.css' ? style : file(path)));
+  const failing = `const { put } = Cache.prototype;
+    Cache.prototype.put = async function (path, response) {
+      if (path !== '/app.js') return put.call(this, path, response);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      throw new DOMException('Full', 'QuotaExceededError');
+    };
+    ${next}`;
+  const times = Number.POSITIVE_INFINITY;
+  edge.stale = { '/style.css': { body: style, times }, '/sw.js': { body: failing, times } };
+  const update = () =>
+    page.evaluate(async () => {
+      const registration = await navigator.serviceWorker.getRegistration();
+      await registration.update();
+      const worker = registration.installing;
+      if (!worker) return 'nothing new';
+      await new Promise((resolve) => {
+        worker.onstatechange = () => /activated|redundant/.test(worker.state) && resolve();
+      });
+      return worker.state;
+    });
+  assert.equal(await update(), 'redundant');
+  assert.deepEqual(await kept(), before, 'every byte is as it was');
+  edge.isDown = true;
+  await page.reload();
+  await page.locator('#status', { hasText: 'No internet' }).waitFor();
+  edge.isDown = false;
+  await page.reload();
+  await welcome(page);
+
+  // Only the service worker itself is new, so it has the same files. They stay in use, also when it can't be stored.
+  const same = (text) => `${text}\n// the same files`;
+  edge.stale = { '/sw.js': { body: same(failing.replace(next, readFileSync(SW, 'utf8'))), times } };
+  assert.equal(await update(), 'redundant');
+  assert.deepEqual(await kept(), before);
+  edge.stale['/sw.js'].body = same(readFileSync(SW, 'utf8'));
+  assert.equal(await update(), 'activated');
+  assert.deepEqual(await kept(), before);
+
+  edge.stale = { '/style.css': { body: style, times }, '/sw.js': { body: next, times } };
+  assert.equal(await update(), 'activated');
+  const after = await kept();
+  assert.deepEqual(after.more, []);
+  assert.notEqual(after.name, before.name);
+  const changed = Object.keys(after.files).filter((path) => after.files[path] !== before.files[path]);
+  assert.deepEqual(changed, ['/style.css']);
   await close();
   passed++;
 });

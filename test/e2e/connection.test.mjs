@@ -570,9 +570,9 @@ test('a request that ended before it left never leaves, wherever it was waiting,
   });
   await gate(page);
   const result = await page.evaluate(async () => {
-    const { gate, realHub, use } = globalThis;
+    const { gate, realHub, soon, use } = globalThis;
     const types = { testConnection: 'test', receive: 'want', answerTest: 'answer', give: 'answer' };
-    const run = async (way, place, isCancelled) => {
+    const run = async (way, place, isCancelled, tries = 1) => {
       const hub = await realHub();
       const type = types[way];
       const asked = new Promise((resolve) => {
@@ -586,7 +586,19 @@ test('a request that ended before it left never leaves, wherever it was waiting,
       if (place === 'behind') hub.signal('peer', { t: 'items' });
       const controller = new AbortController();
       const end = use(way, hub, controller.signal);
-      await Promise.all([held, asked]);
+      // Now and then Chrome can't start a connection at all. Then nothing was tested yet, and it is set up once more.
+      const early = await Promise.race([
+        Promise.all([held, asked]).then(() => null),
+        end.then((how) => `it ended with "${how}" before it asked`),
+        soon(10_000).then(() => 'it never asked'),
+      ]);
+      if (early) {
+        controller.abort();
+        gate.release();
+        hub.end();
+        if (tries < 3) return run(way, place, isCancelled, tries + 1);
+        throw new Error(`${way}, ${place}, ${isCancelled ? 'cancelled' : 'too late'}: ${early}`);
+      }
       const last = hub.signal('peer', { t: 'got' });
       if (isCancelled) controller.abort();
       else await end;
