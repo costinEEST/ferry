@@ -3,8 +3,17 @@
      menu that nobody has sent yet.
    - One database and one folder for each GitHub account: device ID, pairing keys, files sent and received.
      An account never opens another account's database, so nothing can cross over. */
-import { ACCOUNT_DB_PREFIX, DEVICE_DB, FOLDER_PREFIX, LEGACY_DB, LEGACY_FOLDER } from './constants.js';
+import {
+  ACCOUNT_DB_PREFIX,
+  DEVICE_DB,
+  FOLDER_PREFIX,
+  LEGACY_DB,
+  LEGACY_FOLDER,
+  REMOVE_PAUSE,
+  REMOVE_TRIES,
+} from './constants.js';
 import { isFresh } from './queue.js';
+import { wait } from './utils.js';
 
 function database(name, stores) {
   let opening;
@@ -171,7 +180,15 @@ export async function claimLegacy(db, accountId) {
   await deviceDb.put('kv', accountId, 'legacyOwner');
 }
 
-export const removeFile = (folder, name) =>
-  openFolder(folder)
-    .then((dir) => dir.removeEntry(name))
-    .catch(() => {});
+/** Delete a private file, also if something still holds it for a moment. It never fails: what stays is deleted when
+    Ferry opens again. */
+export async function removeFile(folder, name) {
+  for (let i = 0; i < REMOVE_TRIES; i++) {
+    try {
+      return await (await openFolder(folder)).removeEntry(name);
+    } catch (error) {
+      if (error.name !== 'NoModificationAllowedError' && error.name !== 'InvalidStateError') return;
+      await wait(REMOVE_PAUSE);
+    }
+  }
+}

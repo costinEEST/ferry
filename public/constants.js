@@ -1,7 +1,7 @@
 // Values shared by the page, the service worker, the Worker and the tests. No imports and no side effects.
 
 /** The same as in package.json. */
-export const VERSION = '1.6.0';
+export const VERSION = '1.6.1';
 
 export const SECOND = 1000;
 export const MINUTE = 60 * SECOND;
@@ -44,6 +44,10 @@ export const PACKED_TYPES = new Set(
 /** Something in private storage could not be opened: try again after so many seconds, and go on
     with the last one. */
 export const REOPEN_AFTER = [1, 3, 10, 30];
+
+/** A worker that was just stopped can hold its file for a moment. So often its removal is tried, with this pause. */
+export const REMOVE_TRIES = 50;
+export const REMOVE_PAUSE = 100;
 
 /** Signing out waits at most this long for what is just being stored. */
 export const SETTLE_TIMEOUT = 3 * SECOND;

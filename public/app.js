@@ -38,7 +38,6 @@ import {
   fromFiles,
   fromHandle,
   makeArchive,
-  removeArchive,
   whileMaking,
   zipNameOf,
 } from './folders.js';
@@ -561,14 +560,14 @@ async function clearLeftovers() {
   for (const name of names)
     if (!(await isNeeded(name)))
       whileMaking(name, async () => {
-        if (!(await isNeeded(name)) && !ended) await removeArchive(own, name);
+        if (!(await isNeeded(name)) && !ended) await removeFile(own, name);
       }).catch(() => {});
 }
 async function forget(entry) {
   entry.isForgotten = true;
   inbox.delete(entry.id);
   await db.remove('inbox', entry.id);
-  if (entry.storeAs) await removeFile(folder, entry.storeAs);
+  if (entry.storeAs) removeFile(folder, entry.storeAs); // nobody waits for it: it can take a while
 }
 
 /** Drop what is older than a day while the page stays open. Transfers under way may finish first. */
@@ -753,7 +752,7 @@ async function dropShare(id) {
 async function discardShare(share) {
   await dropShare(share.id);
   if (!share.storeAs || share.account !== account.id) return;
-  if (!outbox.some((item) => item.storeAs === share.storeAs)) await removeArchive(folder, share.storeAs);
+  if (!outbox.some((item) => item.storeAs === share.storeAs)) await removeFile(folder, share.storeAs);
 }
 
 async function sendShares(list, to) {
@@ -922,7 +921,7 @@ async function removeSent(item) {
 async function dropCopies(item) {
   await db.remove('outbox', item.id);
   if (item.share) await dropShare(item.share);
-  if (item.storeAs) await removeArchive(folder, item.storeAs);
+  if (item.storeAs) await removeFile(folder, item.storeAs);
 }
 
 /* ---------- folders ----------
@@ -1010,7 +1009,7 @@ async function prepare(job) {
     }
   }
   job.source = null;
-  if (!isKept) await removeArchive(folder, storeAs);
+  if (!isKept) await removeFile(folder, storeAs);
   render();
 }
 function cancelPreparing(job) {

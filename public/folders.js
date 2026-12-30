@@ -1,8 +1,7 @@
 // Folders. A folder is sent as one zip archive, which zipper.js writes straight to this browser's private storage.
 // Here: reading what is in a folder, the rules for names, and running that worker.
 import { ARCHIVE_LOCK, MAX_FILE_NAME, MAX_FOLDER_FILES, PACKED_TYPES } from './constants.js';
-import { openFolder } from './store.js';
-import { cleanFileName, formatSize, toBytes, wait } from './utils.js';
+import { cleanFileName, formatSize, toBytes } from './utils.js';
 
 /** Why a folder could not be prepared. `path` is the file it is about, if it is about one. */
 export class FolderError extends Error {
@@ -222,16 +221,4 @@ export function makeArchive(list, { folder, storeAs, signal, onProgress }) {
     };
     worker.postMessage({ list, folder, storeAs });
   }).finally(() => worker.terminate());
-}
-
-/** A worker that was just stopped can hold its file for a moment. */
-export async function removeArchive(folder, storeAs) {
-  for (let i = 0; i < 50; i++) {
-    try {
-      return await (await openFolder(folder)).removeEntry(storeAs);
-    } catch (error) {
-      if (error.name !== 'NoModificationAllowedError' && error.name !== 'InvalidStateError') return;
-      await wait(100);
-    }
-  }
 }
