@@ -1,13 +1,15 @@
 {
   "name": "ferry",
-  "version": "1.6.1",
+  "version": "1.6.2",
   "private": true,
   "type": "module",
   "description": "Send files directly between your own devices",
   "scripts": {
     "setup": "node scripts/setup.mjs",
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "dev": "npm run stamp && wrangler dev",
+    "deploy": "wrangler deploy && npm run live",
+    "live": "node scripts/live.mjs",
+    "stamp": "node scripts/stamp.mjs",
     "secrets": "wrangler secret bulk .prod.vars",
     "test": "npm run test:unit && npm run test:e2e",
     "test:unit": "node --test --test-timeout=60000 \"test/unit/*.test.mjs\" \"test/server/*.test.mjs\"",

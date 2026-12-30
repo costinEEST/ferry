@@ -69,7 +69,7 @@ Send files, folders, text and links straight from one of your devices to another
 
 5. **Open your address and sign in.** Only the accounts in `ALLOWED_GITHUB_IDS` can. See [Configuration](#configuration) to change them.
 
-To update later, pull the new code and run `npm install` and `npm run deploy` again, or set up [automatic deploys](#automatic-deploys). Then reload Ferry on every device. After updating from version 1.1 or older, you also have to sign in again.
+To update later, pull the new code and run `npm install` and `npm run deploy` again, or set up [automatic deploys](#automatic-deploys). Then reload Ferry on every device. `npm run deploy` ends with "All files are live." once Cloudflare gives out every new file, which can take up to two minutes. Reload your devices after that. After updating from version 1.1 or older, you also have to sign in again.
 
 ## Automatic deploys
 
@@ -98,7 +98,7 @@ Do the first deploy by hand, as in [Install and deploy](#install-and-deploy), an
    |---|---|
    | Git branch | `main` |
    | Build command | Leave empty |
-   | Deploy command | `npm run lint && npm run test:unit && npx wrangler deploy` |
+   | Deploy command | `npm run lint && npm run test:unit && npm run deploy` |
    | Enable Preview Builds (under **Branch control**) | Off, so only `main` is built |
    | API token | Let Cloudflare create it |
 
@@ -115,6 +115,8 @@ The free plan includes 3,000 build minutes a month.
 npm run check && npm run deploy   # deploys the files on your computer, if every test passes
 npx wrangler rollback             # puts the previous version back
 ```
+
+`npm run live` only compares the live site with the files on your computer. For another address, put it after the command: `npm run live -- https://ferry.example.workers.dev`, or set `FERRY_URL` for the deploy.
 
 A rollback changes only the live site. Revert the change on `main` too, or the next merge deploys it again.
 
@@ -213,6 +215,7 @@ sequenceDiagram
 7. **Text.** A text travels like a small file called `Text.txt`, over the same direct connection. The other device fetches it by itself and shows it. The words never go through the hub.
 8. **Notifications.** The Worker sends a standard Web Push message. The file name in it is encrypted with your pairing key, so the push service can't read it. For a text it only says "Text from Laptop", never what is in it.
 9. **Share menu.** Android gives the shared file to Ferry's service worker, which keeps it on the phone until the page has offered it. The file isn't uploaded.
+10. **Updates.** Just after a deploy, Cloudflare can give out some old files next to new ones, and such a mix may not start. So browsers don't cache Ferry's own files, and a small script that runs first gets all of them again when Ferry can't start: twice at most, then it says so. For offline use, the service worker keeps a complete set only if every file has the fingerprint that belongs to its version.
 
 **Accounts are kept apart.** Everything Ferry stores in a browser belongs to one GitHub account: files, pairing keys and device ID are in a separate database and folder for each. If someone else signs in on the same browser, they start empty, and a page left open for the first account disconnects.
 
@@ -245,6 +248,8 @@ sequenceDiagram
 
 | What you see | What to do |
 |---|---|
+| Only the header, and an empty page | The browser has files of two versions. This could happen just after an update, up to version 1.6.1. Press Cmd+Shift+R, or Ctrl+Shift+R on Windows and Linux. On a phone, reload once version 1.6.2 or newer is live. Don't clear the site's data: that deletes the pairing. |
+| "Ferry couldn't start" | It already tried to get all of its files again. Wait a minute, then press **Try again**. Nothing that is stored on this device is lost. |
 | "No direct connection could be made" | Use the same Wi-Fi or hotspot on both devices, not guest Wi-Fi. If Ferry suggests it, open **Connection details** and choose **Allow local connections** on both. See below for why it asks for the microphone. |
 | "The other device didn't answer" | Its page is probably asleep. Look at Ferry there with the screen on, or reload it. |
 | "This device lost its connection to Ferry's server" | It may only have been for a moment, while the devices were finding each other through the server. Try again. If it happens again, check the internet connection on this device. |
@@ -356,6 +361,7 @@ If you change a secret this way, update your password manager copy too. The `SES
 npm run dev        # http://localhost:8787
 npm run lint       # check code style and common mistakes with Biome
 npm run lint:fix   # the same, and fix what can be fixed
+npm run stamp      # after changing a file in public: write its new fingerprint into public/sw.js
 npm run check      # lint, then every test
 ```
 
@@ -369,14 +375,14 @@ To sign in on localhost you need a second GitHub OAuth app with the callback `ht
 npx playwright install chromium   # once
 npm test                          # everything
 npm run test:unit                 # unit and server tests, a few seconds
-npm run test:e2e                  # browser tests, about eight minutes
+npm run test:e2e                  # browser tests, about nine minutes
 ```
 
 | Folder | What it covers |
 |---|---|
 | `test/unit` | The fingerprint of a file, the rules for folders, offers, shares and expiry, encryption, sessions, storage for each account |
 | `test/server` | The real Worker and Durable Object: access rules, accounts kept apart, pairing, limits, push |
-| `test/e2e` | Separate browsers as separate devices: accounts, the share menu, text and links, folders (the zip files are opened with `unzip`), connection details and tests, comparing files that were damaged, resumed or interrupted, data between this version's page and that of 1.2.0, a browser that updates from 1.2.0 with its service worker and stored data, a large file that is cut off and resumes, notifications, blocked networks |
+| `test/e2e` | Separate browsers as separate devices: accounts, the share menu, text and links, folders (the zip files are opened with `unzip`), connection details and tests, comparing files that were damaged, resumed or interrupted, data between this version's page and that of 1.2.0, a browser that updates from 1.2.0 with its service worker and stored data, updates in which old files are mixed with new ones, a large file that is cut off and resumes, notifications, blocked networks |
 
 GitHub and the push service are replaced by stand-ins, so the tests need no keys. GitHub Actions runs everything on each pull request and on `main`.
 
@@ -410,9 +416,11 @@ The tests can't stand in for real Wi-Fi, a real hotspot or a real Android share 
 | `public/transfer.js`, `public/disk.js` | Direct transfer, resuming, writing to disk, comparing |
 | `public/fingerprint.js` | The fingerprint of a file |
 | `public/sw.js` | Share menu, notifications, offline shell |
+| `public/repair.js` | Runs first. Gets all files again when they don't fit together |
 | `scripts/setup.mjs` | Creates the keys |
+| `scripts/stamp.mjs`, `scripts/live.mjs` | The fingerprints in `sw.js`, and waiting until a deploy is live |
 | `.github/workflows/test.yml` | Runs the lint and tests on GitHub |
-| `test/helpers` | Test server, browsers and push receiver |
+| `test/helpers` | Test server, a network that gives out old files, browsers and push receiver |
 
 ## Credits and license
 
