@@ -8,7 +8,7 @@ import { ACCOUNT_CHANNEL, BLOCK } from '../../public/constants.js';
 import { PHONE, pairingCode, ready, signIn, signOut, startBrowsers } from '../helpers/browser.mjs';
 import { startServer } from '../helpers/server.mjs';
 
-const TESTS = 32;
+const TESTS = 33;
 const DISK = readFileSync(new URL('../../public/disk.js', import.meta.url), 'utf8');
 let server;
 let browsers;
@@ -164,6 +164,16 @@ const stored = () =>
     for await (const file of (await openFolder(folder)).values()) sizes.push((await file.getFile()).size);
     return sizes;
   });
+/** Nothing is left, or not for long: what still holds a file can take a moment to let go of it. */
+async function nothingStored() {
+  let sizes;
+  for (let i = 0; i < 30; i++) {
+    sizes = await stored();
+    if (!sizes.length) return;
+    await P.waitForTimeout(100);
+  }
+  assert.deepEqual(sizes, []);
+}
 /** As if an earlier transfer had left this on the phone. Ferry goes on by itself when it opens again. */
 async function leave(offered, data, more = {}) {
   await P.evaluate(
@@ -317,7 +327,7 @@ async function failsTwice(name, data) {
   await P.waitForTimeout(1500);
   assert.equal(await moved(), 2 * data.length);
   assert.equal(downloads, 0);
-  assert.deepEqual(await stored(), []);
+  await nothingStored();
   assert.equal(await L.getByText('(checked)').count(), 0);
   P.off('download', count);
 }
@@ -391,7 +401,7 @@ test('what was wrong twice stays stopped after a reload, until someone tries aga
     await meetAgain();
     await failed.waitFor();
     assert.equal(await answers(), 2);
-    assert.deepEqual(await stored(), []);
+    await nothingStored();
   }
   // It may be wrong twice again.
   const again = arrival('Always wrong.bin').getByRole('button', { name: 'Try again' });
@@ -576,7 +586,7 @@ test('a second wrong copy that can not be noted is kept, and only compared after
     await meetAgain();
     await twice(name);
   });
-  assert.deepEqual(await stored(), []);
+  await nothingStored();
   const before = await answers();
   await meetAgain();
   await twice(name);
@@ -594,7 +604,7 @@ test('a second wrong copy that can not be noted is kept, and only compared after
   await arrival(name).locator('.problem').waitFor({ state: 'detached' });
   await twice(name);
   assert.equal((await moved()) - then, 2 * data.length);
-  assert.deepEqual(await stored(), []);
+  await nothingStored();
   assert.equal(downloads, 0);
   P.off('download', count);
   await wrongPrint(false);
@@ -621,7 +631,7 @@ test('a first wrong copy that can not be noted starts no second try before it is
   await meetAgain();
   await twice(name);
   assert.equal((await moved()) - earlier, 2 * data.length);
-  assert.deepEqual(await stored(), []);
+  await nothingStored();
   // The same, and then Try again with a sender that is right.
   await breaks('second');
   await tryAgain(name);
@@ -705,7 +715,7 @@ test('signing out while a wrong copy is being noted finishes that first, but nev
       await back();
       await twice(name);
     });
-    assert.deepEqual(await stored(), []);
+    await nothingStored();
     if (slow < 1e9) assert.equal(await answers(), earlier + 2, 'nothing is compared again');
     await removeAllFailed();
   }
@@ -764,7 +774,7 @@ test('a copy that has to be compared is never taken from a device that can not c
   await openAgain(L);
   await twice(name);
   assert.equal(await total(), before);
-  assert.deepEqual(await stored(), []);
+  await nothingStored();
   // Someone asks for it once more, and nothing of it is here: then it is honest to take it without a check.
   await laptopIs({ isOld: true });
   await openAgain(L);
@@ -859,7 +869,7 @@ test('Try again gives two whole tries, also when a complete copy is here that no
   await arrival(name).getByRole('button', { name: 'Try again' }).dblclick();
   await twice(name);
   assert.equal((await total()) - before, 2 * data.length);
-  assert.deepEqual(await stored(), []);
+  await nothingStored();
   await laptopIs({});
   await removeAll();
   passed++;
@@ -898,7 +908,7 @@ test('Try again waits when it can not tell what is here, so that no try is lost'
   await arrival(name).locator('.problem').waitFor({ state: 'detached' });
   await twice(name);
   assert.equal((await total()) - before, 2 * data.length);
-  assert.deepEqual(await stored(), []);
+  await nothingStored();
   // Cancelled while it is still trying to read.
   await keepCopy(tryAgain);
   await fails(100);
@@ -912,7 +922,7 @@ test('Try again waits when it can not tell what is here, so that no try is lost'
     await fails(0);
   });
   assert.deepEqual(await records(), []);
-  assert.deepEqual(await stored(), []);
+  await nothingStored();
   await P.getByRole('button', { name: `Download ${name}` }).waitFor();
   await laptopIs({});
   await removeAll();
@@ -947,7 +957,7 @@ test('a cancelled file is only offered again if the other device still offers it
     await P.waitForTimeout(500);
     assert.equal(await P.getByRole('button', { name: `Download ${name}` }).count(), meanwhile === 'withdrawn' ? 0 : 1);
     assert.deepEqual(await records(), []);
-    assert.deepEqual(await stored(), []);
+    await nothingStored();
     if (meanwhile !== 'withdrawn') {
       await L.evaluate(() => {
         globalThis.holds = [];
@@ -965,6 +975,50 @@ test('a cancelled file is only offered again if the other device still offers it
     await Promise.all([openAgain(L), openAgain(P)]);
     await both();
   }
+  passed++;
+});
+
+test('a copy that is still in use when it has to go is deleted as soon as that is possible', async () => {
+  const name = 'In use.bin';
+  await P.evaluate(() => {
+    // What the browser says while a worker has the file open.
+    const { removeEntry } = FileSystemDirectoryHandle.prototype;
+    FileSystemDirectoryHandle.prototype.removeEntry = async function (...args) {
+      if (globalThis.isInUse) throw new DOMException('In use', 'NoModificationAllowedError');
+      return removeEntry.apply(this, args);
+    };
+  });
+  const use = (yes) =>
+    P.evaluate((yes) => {
+      globalThis.isInUse = yes;
+    }, yes);
+  await holdPrints();
+  for (const event of ['withdraw', 'cancel', 'close']) {
+    await offer(name, 50_000);
+    await use(true);
+    await start(name);
+    await checking(name);
+    if (event === 'withdraw') {
+      await L.getByRole('button', { name: `Remove ${name}` }).click();
+      await arrival(name).waitFor({ state: 'detached' });
+    } else {
+      await arrival(name)
+        .getByRole('button', { name: /^Cancel/ })
+        .click();
+      // It is on offer again at once, and doesn't wait for the old copy.
+      await P.getByRole('button', { name: `Download ${name}` }).waitFor({ timeout: 1500 });
+    }
+    await P.waitForTimeout(500);
+    assert.deepEqual(await stored(), [50_000], 'still in use');
+    assert.deepEqual(await records(), []);
+    if (event === 'close') await openAgain(P);
+    else await use(false);
+    await nothingStored();
+    if (event !== 'withdraw') await L.getByRole('button', { name: `Remove ${name}` }).click();
+    await P.locator('#arrivals li').waitFor({ state: 'detached' });
+  }
+  await openAgain(L);
+  await both();
   passed++;
 });
 
@@ -1091,7 +1145,7 @@ async function interrupt(event, on, isWrong) {
     assert.equal(downloads.got.length, 0, 'nothing is downloaded');
     assert.equal(await delivered.count(), 0, 'and nothing is said to have arrived');
     assert.deepEqual(await records(), []);
-    assert.deepEqual(await stored(), []);
+    await nothingStored();
     if (event === 'cancel') await P.getByRole('button', { name: `Download ${name}` }).waitFor();
   } else {
     if (event.startsWith('sign out')) {
@@ -1297,7 +1351,7 @@ test('an original that can no longer be read for the check is said to have chang
   await interrupted('Moved away.bin', data);
   await arrival('Moved away.bin').locator('.problem', { hasText: 'The file was changed or moved' }).waitFor();
   assert.equal(await moved(), 0);
-  assert.deepEqual(await stored(), []);
+  await nothingStored();
   await removeAllFailed();
   passed++;
 });
@@ -1332,7 +1386,7 @@ test('either device can stop during the check, and it works again afterwards', a
     .click();
   await P.getByRole('button', { name: 'Download Stopped.bin' }).waitFor();
   await L.locator('#sent .way').waitFor({ state: 'detached' });
-  assert.deepEqual(await stored(), []);
+  await nothingStored();
 
   await start('Stopped.bin');
   await checking('Stopped.bin');

@@ -3,7 +3,7 @@ import { unseal } from './crypto.js';
 import { deviceDb, openAccount, shareChoice } from './store.js';
 import { describeNews, joinShared, textToSend } from './text.js';
 
-const CACHE = 'ferry-v6';
+const CACHE = 'ferry-v7';
 const SHELL = [
   '/',
   '/style.css',
