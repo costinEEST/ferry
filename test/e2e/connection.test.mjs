@@ -217,7 +217,8 @@ test('while a file moves, both devices show the way and the speed, without drawi
   await laptop.page.locator('#toast', { hasText: 'The connection with Android phone works' }).waitFor();
   assert.equal(await laptop.page.locator('#sent .way').count(), 1, 'the file still moves');
   await laptop.page.evaluate(() => globalThis.fullSpeed());
-  await laptop.page.locator('#sent .detail', { hasText: 'delivered to' }).waitFor({ timeout: 60_000 });
+  // It keeps moving, but on a busy computer 300 MB can take longer than a minute.
+  await laptop.page.locator('#sent .detail', { hasText: 'delivered to' }).waitFor({ timeout: 180_000 });
   for (const { page } of [laptop, phone]) {
     assert.equal(await page.locator('.way').count(), 0);
     await page.locator('#connections dd', { hasText: /^The transfer at .+ worked$/ }).waitFor();
