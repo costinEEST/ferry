@@ -905,7 +905,8 @@ test('the words of sent texts can be hidden on this device', async () => {
   await page.locator('#close-devices').click();
   const isHidden = async () => {
     assert.deepEqual(await sent(page), ['Text']);
-    assert.ok(!(await page.locator('#send').innerHTML()).includes('4711'));
+    // Not only the number: the ID of a device, which is in there too, can contain that by chance.
+    assert.ok(!(await page.locator('#send').innerHTML()).includes('my pin'));
   };
   await isHidden();
   await page.reload();
