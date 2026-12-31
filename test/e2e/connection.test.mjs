@@ -675,7 +675,11 @@ test('connections use a certificate that was made beforehand, and work without o
     };
     /** Until there is another one, and Ferry has taken it. */
     const renewed = async (old) => {
-      while (last === old) await new Promise((resolve) => setTimeout(resolve, 10));
+      const end = performance.now() + 10_000; // not Date.now(), which this test changes
+      while (last === old) {
+        if (performance.now() > end) throw new Error('Chrome made no new certificate within 10 seconds');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
       await new Promise((resolve) => setTimeout(resolve, 10));
     };
     await renewed(undefined);
