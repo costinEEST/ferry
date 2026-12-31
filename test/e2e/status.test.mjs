@@ -240,7 +240,7 @@ test('the header stays small and whole on narrow screens, with long names and la
 });
 
 test('the lamp and the words in the header agree, are said once, and leave no gap when there are none', async () => {
-  await P.locator('#status', { hasText: /^Mac online$/ }).waitFor();
+  await P.locator('#status', { hasText: /^(?!.* and ).+ online$/ }).waitFor(); // one device, whatever the system calls it
   for (const width of [360, 375, 390, 412, 430]) {
     await P.setViewportSize({ width, height: 844 });
     const [header, button] = [await P.locator('header').boundingBox(), await P.locator('#open-devices').boundingBox()];
