@@ -217,7 +217,8 @@ test('while a file moves, both devices show the way and the speed, without drawi
   await laptop.page.locator('#toast', { hasText: 'The connection with Android phone works' }).waitFor();
   assert.equal(await laptop.page.locator('#sent .way').count(), 1, 'the file still moves');
   await laptop.page.evaluate(() => globalThis.fullSpeed());
-  await laptop.page.locator('#sent .detail', { hasText: 'delivered to' }).waitFor({ timeout: 60_000 });
+  // It keeps moving, but on a busy computer 300 MB can take longer than a minute.
+  await laptop.page.locator('#sent .detail', { hasText: 'delivered to' }).waitFor({ timeout: 180_000 });
   for (const { page } of [laptop, phone]) {
     assert.equal(await page.locator('.way').count(), 0);
     await page.locator('#connections dd', { hasText: /^The transfer at .+ worked$/ }).waitFor();
@@ -429,8 +430,10 @@ async function probe() {
         this.dispatchEvent(new CustomEvent(`peer:${name}`, { detail: { from: 'peer', ...detail } }));
       }
     };
+    // Made beforehand, as Ferry does: on a busy computer the browser's own one is sometimes not ready in time.
+    const certificate = RTCPeerConnection.generateCertificate({ name: 'ECDSA', namedCurve: 'P-256' });
     globalThis.question = async () => {
-      const pc = new RTCPeerConnection();
+      const pc = new RTCPeerConnection({ certificates: [await certificate] });
       pc.createDataChannel('x');
       await pc.setLocalDescription();
       const sdp = pc.localDescription.toJSON();
@@ -438,7 +441,7 @@ async function probe() {
       return { from: 'peer', sid: 'sid', sdp };
     };
     globalThis.answerTo = async (offer) => {
-      const pc = new RTCPeerConnection();
+      const pc = new RTCPeerConnection({ certificates: [await certificate] });
       await pc.setRemoteDescription(offer);
       await pc.setLocalDescription();
       const { type, sdp } = pc.localDescription;
@@ -670,12 +673,22 @@ test('connections use a certificate that was made beforehand, and work without o
       await new Promise((resolve) => setTimeout(resolve, 200));
       return made.at(-1);
     };
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    /** Until there is another one, and Ferry has taken it. */
+    const renewed = async (old) => {
+      const end = performance.now() + 10_000; // not Date.now(), which this test changes
+      while (last === old) {
+        if (performance.now() > end) throw new Error('Chrome made no new certificate within 10 seconds');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    };
+    await renewed(undefined);
     const first = last;
     const results = [(await connect())[0] === first, (await connect())[0] === first];
     const { now } = Date;
     Date.now = () => now() + 29.5 * 86_400_000; // it is about to expire
     results.push(await connect()); // this one goes without, and asks for a new one
+    await renewed(first);
     Date.now = now;
     const next = await connect();
     results.push(next[0] !== first && next[0] === last);
@@ -696,7 +709,8 @@ test('a confirmation that arrives while the sender gives up on a file it cannot 
   await page.goto(`${server.base}/constants.js`);
   const result = await page.evaluate(async () => {
     const { give } = await import('/transfer.js');
-    const receiver = new RTCPeerConnection();
+    const certificates = [await RTCPeerConnection.generateCertificate({ name: 'ECDSA', namedCurve: 'P-256' })]; // or it may not be ready in time
+    const receiver = new RTCPeerConnection({ certificates });
     const channel = receiver.createDataChannel('file');
     await receiver.setLocalDescription();
     const request = { from: 'peer', sid: 'sid', sdp: receiver.localDescription.toJSON() };

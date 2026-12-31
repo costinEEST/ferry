@@ -85,7 +85,7 @@ let isChosen = false; // did the user pick the target on this page? If not, it f
 let lostTarget = ''; // name of the chosen device that was removed
 let hideWords = false; // show "Text" instead of the first words of what was sent
 let unstored = []; // files that wait for a destination and didn't fit in storage
-let outbox = []; // what we offer: { id, name, size, type, at, to: null | [ids], got: [ids], checked: [ids], file, kind, label, batch, n, unsaved, share, storeAs }
+let outbox = []; // what we offer: { id, name, size, type, at, to: null | [ids], got: [ids], checked: [ids], file, kind, label, batch, n, unsaved, share: the ID of the share it was made from, storeAs }
 let preparing = []; // folders on their way to the outbox: { id, name, source, to, state, count, have, total, problem, controller }
 const giving = new Map(); // `${item}:${peer}` -> bytes confirmed
 const uploads = new Set(); // an AbortController for each file being sent
@@ -463,6 +463,8 @@ async function loadSaved() {
     const state = item.storeAs && isFresh(item) ? await openArchive(item) : 'open';
     if (isFresh(item) && state !== 'gone') outbox.push(item);
     else db.remove('outbox', item.id);
+    // The page closed after it was stored, but before the share it was made from was deleted.
+    if (item.share) dropShare(item.share);
   }
   outbox.sort(inOutboxOrder); // newest first, as before the page closed
   for (const { partAs, ...entry } of await db.all('inbox')) {
@@ -565,11 +567,35 @@ async function clearLeftovers() {
         if (!(await isNeeded(name)) && !ended) await removeFile(own, name);
       }).catch(() => {});
 }
+/** Delete a record that has to go. The first try begins before this returns: if the page closes right after a click,
+    what was removed doesn't come back. Gives whether it worked. */
+async function surely(remove) {
+  for (const pause of [200, 1000, 0]) {
+    try {
+      await remove();
+      return true;
+    } catch (error) {
+      console.info('Not removed:', error);
+      await wait(pause);
+    }
+  }
+  return false;
+}
+const sayNotRemoved = (name) =>
+  toast(`This browser couldn't delete ${name} from its storage. If it is back after a reload, remove it again.`);
+
 async function forget(entry) {
   entry.isForgotten = true;
   inbox.delete(entry.id);
-  await db.remove('inbox', entry.id);
+  const isRemoved = await surely(() => db.remove('inbox', entry.id));
   if (entry.storeAs) removeFile(folder, entry.storeAs); // nobody waits for it: it can take a while
+  return isRemoved;
+}
+/** Someone doesn't want it here any more. */
+async function clearEntry(entry) {
+  const isRemoved = await forget(entry);
+  render();
+  if (!isRemoved) sayNotRemoved(labelOf(entry.item, hideWords));
 }
 
 /** Drop what is older than a day while the page stays open. Transfers under way may finish first. */
@@ -674,7 +700,7 @@ async function offer(things, to) {
   }
   if (!accepted.length) return { items: [], refused };
   const at = Date.now();
-  const items = accepted.map(({ file, name = file.name, type = file.type, storeAs, kind, label, batch, n }) => ({
+  const items = accepted.map(({ file, name = file.name, type = file.type, storeAs, kind, label, batch, n, share }) => ({
     id: crypto.randomUUID(),
     name: name.slice(0, MAX_FILE_NAME),
     size: file.size,
@@ -686,6 +712,7 @@ async function offer(things, to) {
     ...(storeAs && { storeAs }),
     ...(kind && { kind, label }),
     ...(batch && { batch, n }),
+    ...(share && { share }), // from now on, removing it removes that record too
   }));
   outbox.unshift(...items);
   render();
@@ -697,14 +724,23 @@ async function offer(things, to) {
   } else if (!refused.length) toast('Add another device to receive this. Open Devices to get a pairing code.');
 
   // Keep a copy so the offer survives closing the page. If there's no room, it lasts while the page is open.
+  const drops = [];
   for (const item of items) {
+    // Removed while the ones before it were being stored. Later than this, removing it comes after storing it.
+    if (removed.has(item)) continue;
     try {
       await saveItem(item);
-      if (!ended && !outbox.includes(item)) await db.remove('outbox', item.id);
     } catch {
-      item.unsaved = true;
+      item.unsaved = true; // no room for a second copy, so the share it was made from has to stay
+      continue;
     }
+    if (item.share) drops.push(dropShare(item.share).then((isDropped) => isDropped || item));
   }
+  const left = (await Promise.all(drops)).filter((item) => item !== true && !removed.has(item));
+  if (left.length)
+    toast(
+      `This browser couldn't delete its first copy of ${listNames(left.map((item) => labelOf(item, hideWords)))}. Ferry tries again when it opens.`,
+    );
   render();
   return { items, refused };
 }
@@ -734,7 +770,9 @@ async function loadShares() {
   const state = () => [target?.id, lostTarget, ...shares.map((share) => share.id)].join();
   const before = state();
   const known = new Set(shares.map((share) => share.id));
-  shares = sharesToConfirm(all, account.id, { except: (share) => taken(share) || share.isGone });
+  shares = sharesToConfirm(all, account.id, {
+    except: (share) => taken(share) || share.isGone || dropped.has(share.id),
+  });
   const isMeant = ({ to }) => (to.id ?? to) === (target?.id ?? 'all');
   // The choice on this page was made before these arrived, so it doesn't count for them.
   if (isChosen && target && shares.some((share) => !known.has(share.id) && !isMeant(share))) target = null;
@@ -745,16 +783,22 @@ async function loadShares() {
   if (hasUnread()) tryLater();
 }
 
+/** What is being deleted, or is. A list that was read just before that doesn't show it again. */
+const dropped = new Set();
 async function dropShare(id) {
+  dropped.add(id);
   unstored = unstored.filter((share) => share.id !== id);
-  await removeShare(id);
+  const isRemoved = await surely(() => removeShare(id));
+  if (!isRemoved) dropped.delete(id);
+  return isRemoved;
 }
 
 /** The user or time decided against it, so its archive goes too, unless it is on offer already. */
 async function discardShare(share) {
-  await dropShare(share.id);
-  if (!share.storeAs || share.account !== account.id) return;
+  const isRemoved = await dropShare(share.id);
+  if (ended || !share.storeAs || share.account !== account.id) return isRemoved;
   if (!outbox.some((item) => item.storeAs === share.storeAs)) await removeFile(folder, share.storeAs);
+  return isRemoved;
 }
 
 async function sendShares(list, to) {
@@ -780,18 +824,13 @@ async function sendShares(list, to) {
   // Some may have passed a day while they waited. Sending them now would give them another one.
   const ready = list.filter((share) => isFresh(share));
   const expired = list.filter((share) => !ready.includes(share));
-  if (ready.length) await moveToOutbox(ready, to);
+  if (ready.length)
+    await offer(
+      ready.map((share) => ({ ...share, share: share.id })),
+      to,
+    );
   for (const share of expired) await discardShare(share);
   if (expired.length) toast(`${countThings(expired)} waited for more than a day and will not be sent.`);
-}
-async function moveToOutbox(list, to) {
-  const { items, refused } = await offer(list, to);
-  const accepted = list.filter((share) => !refused.includes(share));
-  for (const [i, item] of items.entries()) {
-    if (item.unsaved)
-      item.share = accepted[i].id; // no room for a second copy, so the first one has to stay
-    else await dropShare(accepted[i].id);
-  }
 }
 
 /** Shared while signed in: the user has just picked Ferry, so send it where they want their shares to go. */
@@ -816,6 +855,7 @@ function renderShares() {
     `Not sent yet: ${listNames(names)}${unread.length ? `. ${listNames(unread)} can’t be read right now. Ferry keeps trying.` : ''}`;
   $('send-shares').textContent = target ? `Send to ${target.name}` : 'Choose where to send';
   $('send-shares').disabled = sendingShares || !target;
+  $('drop-shares').disabled = sendingShares; // some are on offer already: there each can be removed
 }
 let sendingShares = false;
 $('send-shares').onclick = async () => {
@@ -831,8 +871,10 @@ $('send-shares').onclick = async () => {
   }
 };
 $('drop-shares').onclick = async () => {
-  for (const share of shares) if (!ended) await discardShare(share);
+  const removed = await Promise.all(shares.map(discardShare)); // all begin now, in case the page closes
+  if (ended) return;
   await loadShares();
+  if (removed.includes(false)) toast("This browser couldn't delete everything. What is left still waits here.");
 };
 
 /** A page that was opened before an update, and doesn't understand a list in parts. */
@@ -915,15 +957,21 @@ function onGot({ detail: { from, item: id, same } }) {
 }
 
 async function removeSent(item) {
-  outbox = outbox.filter((i) => i !== item);
+  outbox = outbox.filter((i) => i !== item); // from here on a request for it is refused
+  const removing = dropCopies(item); // before the page is drawn and the others are told, which can take a while
   render();
   shareOutbox();
-  await dropCopies(item);
+  if (!(await removing)) sayNotRemoved(labelOf(item, hideWords));
 }
+const removed = new WeakSet(); // items that must not be stored any more, also not after signing out
 async function dropCopies(item) {
-  await db.remove('outbox', item.id);
-  if (item.share) await dropShare(item.share);
+  removed.add(item);
+  const results = await Promise.all([
+    surely(() => db.remove('outbox', item.id)),
+    item.share ? dropShare(item.share) : true,
+  ]);
   if (item.storeAs) await removeFile(folder, item.storeAs);
+  return !results.includes(false);
 }
 
 /* ---------- folders ----------
@@ -1416,7 +1464,8 @@ function cancel(entry) {
   setTimeout(
     () =>
       inbox.get(id) === entry && // or the other device has withdrawn it meanwhile
-      forget(entry).then(() => {
+      forget(entry).then((isRemoved) => {
+        if (!isRemoved) sayNotRemoved(labelOf(item, hideWords));
         // Removing it can take a while. Meanwhile it can be withdrawn, or be here again from a new list.
         if (wasOffered && !ended && offeredBy.get(peer)?.has(id) && !inbox.has(id))
           inbox.set(id, { id, peer, from, item, state: 'offered', have: 0, at: Date.now() });
@@ -1843,7 +1892,7 @@ function render() {
         buttons = [main('Try again', () => tryAgain(entry)), plain('Cancel', () => cancel(entry))];
       }
       if (state === 'saved') {
-        const clear = plain('Clear', () => forget(entry).then(render));
+        const clear = plain('Clear', () => clearEntry(entry));
         if (entry.isUnread) {
           text.textContent = `${facts}. It has arrived, but can’t be read right now.`;
           text.classList.add('problem');
@@ -1924,7 +1973,7 @@ function textArrival(entry, entries, isNext) {
         ),
       plain('Copy', () => copyText(entry)),
       !isOnlyLink && plain('Save as .txt', () => handOver(textFile(entry.text))),
-      plain('Clear', () => forget(entry).then(render)),
+      plain('Clear', () => clearEntry(entry)),
     ),
   );
 }

@@ -1,6 +1,6 @@
 {
   "name": "ferry",
-  "version": "1.6.2",
+  "version": "1.6.3",
   "private": true,
   "type": "module",
   "description": "Send files directly between your own devices",

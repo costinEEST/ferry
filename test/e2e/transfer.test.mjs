@@ -4,7 +4,7 @@ import { createHash, randomBytes, webcrypto } from 'node:crypto';
 import { closeSync, createReadStream, openSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { PHONE, ready, share, signIn, startBrowsers, waitForProgress } from '../helpers/browser.mjs';
+import { notified, PHONE, ready, share, signIn, startBrowsers, waitForProgress } from '../helpers/browser.mjs';
 import { pushReceiver } from '../helpers/push.mjs';
 import { connect, OWNER, startServer } from '../helpers/server.mjs';
 
@@ -176,7 +176,7 @@ test('files cross between a laptop and a phone', async (t) => {
   const registrationId = await registered;
   await phone.page.goto('about:blank');
   await cdp.send('ServiceWorker.deliverPushMessage', { origin: base, registrationId, data: JSON.stringify(sealed) });
-  await new Promise((r) => setTimeout(r, 1500));
+  await notified(phone.context);
   await phone.page.goto(base);
   const note = await phone.page.evaluate(
     async () => (await (await navigator.serviceWorker.ready).getNotifications()).map((n) => [n.title, n.body])[0],
