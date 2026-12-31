@@ -3,5 +3,10 @@
   Referrer-Policy: no-referrer
   X-Content-Type-Options: nosniff
   Permissions-Policy: camera=(), geolocation=(), microphone=(self)
+  Cache-Control: no-store
 /vendor/*
+  ! Cache-Control
+  Cache-Control: public, max-age=604800
+/icons/*
+  ! Cache-Control
   Cache-Control: public, max-age=604800

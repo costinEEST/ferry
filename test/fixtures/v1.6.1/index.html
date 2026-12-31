@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Ferry</title>
+  <meta name="description" content="Send files directly between your own devices">
+  <meta name="theme-color" content="#12386b">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icons/icon-192.png">
+  <link rel="apple-touch-icon" href="/icons/icon-192.png">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <h1><img src="/icons/mark.svg" alt="" width="34" height="34">Ferry</h1>
+    <p id="status" role="status"></p>
+    <button type="button" id="open-devices" class="plain" hidden>Devices</button>
+  </header>
+
+  <main id="view-loading"></main>
+
+  <main id="view-welcome" class="gate" hidden>
+    <h2>Move files between your own devices</h2>
+    <p>Files travel straight from one device to the other over your Wi-Fi or hotspot. They are never uploaded to a server.</p>
+    <p id="login-error" class="problem" hidden></p>
+    <p id="waiting-shares" hidden></p>
+    <a class="button" href="/auth/login">Sign in with GitHub</a>
+  </main>
+
+  <main id="view-pair" class="gate" hidden>
+    <h2>Pair this device</h2>
+    <p>On a device that already uses Ferry, open Devices, then Show pairing code. Scan the QR code with this device's camera, or type the code here.</p>
+    <form id="pair-form">
+      <label for="pair-code">Pairing code</label>
+      <input id="pair-code" autocomplete="off" autocapitalize="characters" spellcheck="false" required>
+      <p id="pair-error" class="problem" role="alert" hidden></p>
+      <button type="submit" class="button">Pair device</button>
+    </form>
+    <p class="aside">No paired device left? <button type="button" id="reset" class="link">Start again with a new code</button></p>
+  </main>
+
+  <main id="view-stopped" class="gate" hidden>
+    <h2 id="stopped-title">Ferry has stopped</h2>
+    <p id="stopped-text"></p>
+    <button type="button" id="resume" class="button"></button>
+  </main>
+
+  <main id="view-app" hidden>
+    <section id="tips" aria-label="Setup" hidden></section>
+
+    <section id="send" aria-labelledby="send-title">
+      <h2 id="send-title">Send</h2>
+      <fieldset id="targets"><legend>To</legend><p id="target-lost" class="problem" role="alert" hidden></p><div id="target-list"></div></fieldset>
+      <div id="shares" hidden>
+        <p id="shares-text"></p>
+        <div class="buttons"><button type="button" id="send-shares" class="button"></button><button type="button" id="drop-shares" class="plain">Discard</button></div>
+      </div>
+      <label id="quay" for="picker">
+        <input id="picker" type="file" multiple>
+        <span class="with-mouse"><strong>Drop files or folders here</strong>or click to choose them</span>
+        <span class="with-touch"><strong>Choose files</strong>or share them to Ferry from another app</span>
+      </label>
+      <div class="actions">
+        <button type="button" id="open-text" class="plain">Send text or a link</button>
+        <button type="button" id="open-folder" class="plain" hidden>Choose a folder</button>
+        <input id="folder-picker" type="file" webkitdirectory hidden>
+      </div>
+      <p id="keep-open" hidden></p>
+      <p id="outdated" class="problem" role="status" hidden></p>
+      <ul id="preparing" class="cargo" aria-label="Folders being prepared"></ul>
+      <ul id="sent" class="cargo"></ul>
+    </section>
+
+    <section id="receive" aria-labelledby="receive-title">
+      <div class="heading"><h2 id="receive-title">From your other devices</h2><button type="button" id="download-all" class="plain" hidden>Download all</button></div>
+      <ul id="arrivals" class="cargo"></ul>
+      <p id="no-arrivals" class="empty"></p>
+      <details id="trouble">
+        <summary>Connection details</summary>
+        <p id="own-connection"></p>
+        <ul id="connections"></ul>
+        <h3>If devices can't connect</h3>
+        <p>Both devices need Ferry open and should be on the same Wi-Fi or hotspot. Guest Wi-Fi often blocks devices from reaching each other.</p>
+        <p>On a phone hotspot, browsers hide your local address, which can stop the connection. Allowing the microphone lifts that limit. Ferry turns it off at once and records nothing. Do this on both devices.</p>
+        <div class="actions">
+          <button type="button" id="local-access" class="plain">Allow local connections</button>
+          <button type="button" id="copy-details" class="plain">Copy details</button>
+        </div>
+        <p class="aside">The copied text has no names, addresses or keys. Ferry forgets all of this when you close the page.</p>
+      </details>
+    </section>
+  </main>
+
+  <dialog id="devices" aria-labelledby="devices-title">
+    <div class="heading"><h2 id="devices-title">Devices</h2><button type="button" id="close-devices" class="plain">Close</button></div>
+    <ul id="device-list"></ul>
+    <div class="actions">
+      <button type="button" id="rename" class="plain">Rename this device</button>
+      <button type="button" id="push-toggle" class="plain"></button>
+    </div>
+    <fieldset id="share-to">
+      <legend>When you share from another app</legend>
+      <label><input type="radio" name="share-to" value="all"> Send to all my devices</label>
+      <label><input type="radio" name="share-to" value="ask"> Ask me where to send</label>
+      <label><input type="radio" name="share-to" value="last"> <span id="share-to-last">Send to the device I chose last</span></label>
+    </fieldset>
+    <label class="check"><input type="checkbox" id="hide-words"> Hide text previews in the list of what I send</label>
+    <section aria-labelledby="add-title">
+      <h3 id="add-title">Add a device</h3>
+      <button type="button" id="show-code" class="button">Show pairing code</button>
+      <div id="code-panel" hidden>
+        <img id="qr" alt="QR code that opens Ferry and pairs the device" width="200" height="200">
+        <div>
+          <p>Scan this with the new device's camera, then sign in with the same GitHub account.</p>
+          <p>Or open <strong id="site"></strong> there and type:</p>
+          <p><code id="code"></code></p>
+          <p class="aside">Anyone with this code and your GitHub login can read what you send, so keep it private.</p>
+          <p class="aside">Lost a device? <button type="button" id="replace" class="link">Replace this code</button></p>
+        </div>
+      </div>
+    </section>
+    <p class="aside">Signed in as <span id="login"></span>. <button type="button" id="logout" class="link">Sign out</button></p>
+  </dialog>
+
+  <dialog id="text-dialog" aria-labelledby="text-title">
+    <div class="heading"><h2 id="text-title">Send text or a link</h2><button type="button" id="close-text" class="plain">Close</button></div>
+    <form id="text-form">
+      <label for="text">Text</label>
+      <textarea id="text" rows="4" aria-describedby="text-error" autofocus></textarea>
+      <p id="text-error" class="problem" role="alert"></p>
+      <button type="submit" id="send-text" class="button"></button>
+    </form>
+  </dialog>
+
+  <div id="veil" hidden><p>Drop to send</p></div>
+  <div id="toast" role="status" aria-live="polite"></div>
+
+  <script src="/vendor/qrcode.js"></script>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

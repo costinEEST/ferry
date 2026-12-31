@@ -236,7 +236,9 @@ addEventListener('pageshow', (event) => {
 async function start() {
   await readPairingLink();
   if ('serviceWorker' in navigator)
-    navigator.serviceWorker.register('/sw.js', { type: 'module' }).catch((e) => console.warn('Service worker', e));
+    navigator.serviceWorker
+      .register('/sw.js', { type: 'module', updateViaCache: 'none' })
+      .catch((e) => console.warn('Service worker', e));
 
   const params = new URLSearchParams(location.search);
   if (location.search) history.replaceState(null, '', '/');
@@ -2371,4 +2373,10 @@ $('text-form').onsubmit = async (event) => {
   }
 };
 
-start();
+globalThis.ferryStart?.done(); // for repair.js: every script is here, and they fit together
+start().catch((error) => {
+  console.error('Start', error);
+  if (ended) return;
+  if ($('view-loading').hidden) toast('Something went wrong while Ferry was opening. Reload the page.');
+  else globalThis.ferryStart?.fail();
+});

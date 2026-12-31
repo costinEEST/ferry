@@ -54,3 +54,18 @@ export const cleanDeviceName = (name) =>
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, MAX_DEVICE_NAME) || 'Unnamed device';
+
+const TYPES = {
+  html: ['text/html'],
+  js: ['text/javascript', 'application/javascript'],
+  css: ['text/css'],
+  webmanifest: ['application/manifest+json', 'application/json'],
+  woff2: ['font/woff2', 'application/font-woff2'],
+  png: ['image/png'],
+};
+/** Whether a browser would use this file of Ferry with this Content-Type header. The right bytes alone are not enough:
+    it runs no script that comes as plain text, for example. */
+export function hasRightType(path, header) {
+  const type = (header ?? '').split(';')[0].trim().toLowerCase();
+  return TYPES[path === '/' ? 'html' : path.split('.').at(-1)]?.includes(type) ?? false;
+}

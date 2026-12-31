@@ -6,6 +6,7 @@ import {
   countFiles,
   formatSize,
   fromBase64Url,
+  hasRightType,
   joinBytes,
   listNames,
   toBase64Url,
@@ -50,4 +51,32 @@ test('device names are trimmed and never empty', () => {
   assert.equal(cleanDeviceName('  My \n phone '), 'My phone');
   assert.equal(cleanDeviceName(undefined), 'Unnamed device');
   assert.equal(cleanDeviceName('x'.repeat(99)).length, 40);
+});
+
+test('a file is only taken with exactly the type that a browser uses it with', () => {
+  const right = {
+    '/': ['text/html', 'text/html; charset=utf-8', 'Text/HTML ;charset=UTF-8'],
+    '/app.js': ['text/javascript', 'application/javascript', 'TEXT/JAVASCRIPT; charset=utf-8', ' text/javascript;'],
+    '/vendor/zip-2.29.0.js': ['text/javascript'],
+    '/style.css': ['text/css; charset=utf-8'],
+    '/manifest.webmanifest': ['application/manifest+json', 'application/json'],
+    '/a.woff2': ['font/woff2'],
+    '/icons/badge.png': ['image/png'],
+  };
+  for (const [path, types] of Object.entries(right))
+    for (const type of types) assert.equal(hasRightType(path, type), true, `${path} as ${type}`);
+  const wrong = [
+    'application/javascript+json',
+    'text/javascript-x',
+    'x-text/javascript',
+    'text/plain',
+    'text',
+    ';',
+    '',
+  ];
+  for (const type of [...wrong, 'text/plain; text/javascript', null, undefined])
+    assert.equal(hasRightType('/app.js', type), false, `a script as ${type}`);
+  assert.equal(hasRightType('/', 'text/javascript'), false);
+  assert.equal(hasRightType('/style.css', 'text/html'), false);
+  assert.equal(hasRightType('/unknown.xyz', 'text/plain'), false);
 });

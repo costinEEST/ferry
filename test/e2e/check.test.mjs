@@ -161,7 +161,12 @@ const stored = () =>
   P.evaluate(async () => {
     const { folder, openFolder } = await ferry();
     const sizes = [];
-    for await (const file of (await openFolder(folder)).values()) sizes.push((await file.getFile()).size);
+    for await (const handle of (await openFolder(folder)).values()) {
+      const file = await handle.getFile().catch((error) => {
+        if (error.name !== 'NotFoundError') throw error; // that one was deleted after it was listed
+      });
+      if (file) sizes.push(file.size);
+    }
     return sizes;
   });
 /** Nothing is left, or not for long: what still holds a file can take a moment to let go of it. */
