@@ -93,6 +93,12 @@ test('an update with an old file in it repairs itself, and what is stored stays'
   await ready(page);
   await page.setInputFiles('#picker', [{ name: 'offered.txt', mimeType: 'text/plain', buffer: Buffer.from('x') }]);
   await page.locator('#sent li').waitFor();
+  // Listed is not stored yet, and the reload below would come first on a slow computer.
+  await until(
+    page,
+    () => page.evaluate(async () => (await (await ferry()).db.all('outbox')).length),
+    (count) => count === 1,
+  );
   // A text that arrived, and a file of which half is here.
   await page.evaluate(async () => {
     const { db, folder, openFolder } = await ferry();
