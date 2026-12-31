@@ -3,10 +3,11 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, beforeEach, test } from 'node:test';
+import { ACCOUNT_CHANNEL } from '../../public/constants.js';
 import { PHONE, pairingCode, ready, signIn, startBrowsers } from '../helpers/browser.mjs';
 import { startServer } from '../helpers/server.mjs';
 
-const TESTS = 7; // all have to pass, or the browsers are kept for a look
+const TESTS = 13; // all have to pass, or the browsers are kept for a look
 let server;
 let browsers;
 let L;
@@ -86,6 +87,37 @@ const again = async (page) => {
   await ready(page);
   await both();
 };
+
+/** Two files from the share menu wait on the laptop. */
+async function sharesWait() {
+  await L.evaluate(async () => {
+    const { deviceDb } = await ferry();
+    const account = await deviceDb.get('kv', 'account');
+    for (const n of [0, 1])
+      await deviceDb.put('shared', {
+        ...{ id: `share-${n}`, batch: 'b', n, account, to: 'ask', at: Date.now() },
+        ...{ name: `Waits ${n}.txt`, type: 'text/plain', size: 1, file: new File(['x'], `Waits ${n}.txt`) },
+      });
+  });
+  await again(L);
+  await L.locator('#shares-text', { hasText: 'Waits 0.txt and Waits 1.txt' }).waitFor();
+}
+/** Send them to all devices. With `isHeld` storing the first one doesn't end. */
+async function sendShares({ isHeld }) {
+  await L.locator('.target').first().click();
+  await L.evaluate((isHeld) => {
+    globalThis.asked = [];
+    globalThis.isHeld = isHeld;
+  }, isHeld);
+  await L.locator('#send-shares').click();
+  await L.waitForFunction(() => globalThis.asked.includes('put outbox Waits 0.txt'));
+}
+const release = () =>
+  L.evaluate(() => {
+    globalThis.isHeld = false;
+  });
+const names = async () => (await L.locator('#sent .name').allTextContents()).sort();
+const waits = async () => ((await L.locator('#shares').isVisible()) ? L.locator('#shares-text').textContent() : '');
 
 /** Each test begins with nothing, also after one that failed. */
 beforeEach(async () => {
@@ -168,17 +200,7 @@ test('Clear and Discard begin to delete everything within the click', async () =
   await P.getByLabel('Text', { exact: true }).fill('Read this');
   await P.locator('#send-text').click();
   await L.locator('#arrivals li.text', { hasText: 'Read this' }).waitFor();
-  await L.evaluate(async () => {
-    const { deviceDb } = await ferry();
-    const account = await deviceDb.get('kv', 'account');
-    for (const n of [0, 1])
-      await deviceDb.put('shared', {
-        ...{ id: `share-${n}`, batch: 'b', n, account, to: 'ask', at: Date.now() },
-        ...{ name: `Waits ${n}.txt`, type: 'text/plain', size: 1, file: new File(['x'], `Waits ${n}.txt`) },
-      });
-  });
-  await again(L);
-  await L.locator('#shares-text', { hasText: 'Waits 0.txt and Waits 1.txt' }).waitFor();
+  await sharesWait();
   const click = (selector) =>
     L.evaluate((selector) => {
       globalThis.asked = [];
@@ -264,5 +286,119 @@ test('from the click on, a request for the file is refused, although its record 
   await L.getByRole('button', { name: 'Remove Late.txt' }).click();
   await untilStored(L, 'outbox', 0);
   await P.locator('#arrivals li').waitFor({ state: 'detached' });
+  passed++;
+});
+
+test('a file that was removed before it was stored is not stored when another tab signs out either', async () => {
+  await L.evaluate(() => {
+    globalThis.asked = [];
+    globalThis.isHeld = true;
+  });
+  await L.setInputFiles('#picker', files('First.txt', 'Second.txt', 'Third.txt'));
+  await L.waitForFunction(() => globalThis.asked.includes('put outbox First.txt'));
+  await L.getByRole('button', { name: 'Remove Second.txt' }).click();
+  await L.evaluate((channel) => new BroadcastChannel(channel).postMessage(null), ACCOUNT_CHANNEL);
+  await L.locator('#view-stopped').waitFor();
+  await release();
+  // The others were not removed, so they are stored as always.
+  await L.waitForFunction(() => globalThis.asked.includes('put outbox Third.txt'));
+  await untilStored(L, 'outbox', 2);
+  await again(L);
+  assert.deepEqual(await names(), ['First.txt', 'Third.txt']);
+  passed++;
+});
+
+test('a share that is removed while the one before it is being stored leaves nothing behind', async () => {
+  await sharesWait();
+  await sendShares({ isHeld: true });
+  const asked = await L.evaluate(() => {
+    globalThis.asked = [];
+    document.querySelector('[aria-label="Remove Waits 1.txt"]').click();
+    const asked = globalThis.asked;
+    location.reload(); // the first one is still being stored
+    return asked;
+  });
+  assert.deepEqual(asked, ['delete outbox', 'commit', 'delete shared', 'delete kv', 'commit']);
+  await L.waitForEvent('load');
+  await ready(L);
+  await both();
+  await L.locator('#shares-text', { hasText: 'Waits 0.txt' }).waitFor();
+  assert.doesNotMatch(await waits(), /Waits 1/);
+  assert.deepEqual(await names(), []);
+  assert.equal(await records(L, 'shared'), 1);
+  passed++;
+});
+
+test('each share is in one list only, also when the page closes while the next one is being stored', async () => {
+  await sharesWait();
+  await L.evaluate(() => {
+    // Only the second one takes for ever.
+    const { put } = IDBObjectStore.prototype;
+    IDBObjectStore.prototype.put = function (value, ...key) {
+      globalThis.isHeld = value?.name === 'Waits 1.txt';
+      return put.call(this, value, ...key);
+    };
+  });
+  await sendShares({ isHeld: false });
+  await L.waitForFunction(() => globalThis.asked.includes('put outbox Waits 1.txt'));
+  await untilStored(L, 'shared', 1);
+  await again(L);
+  await L.locator('#shares-text', { hasText: 'Waits 1.txt' }).waitFor();
+  assert.doesNotMatch(await waits(), /Waits 0/);
+  assert.deepEqual(await names(), ['Waits 0.txt']);
+  passed++;
+});
+
+test('what could not be deleted after sending is told once, and deleted when Ferry opens again', async () => {
+  await sharesWait();
+  await L.evaluate(() => {
+    globalThis.failures = 99;
+  });
+  await sendShares({ isHeld: false });
+  const told = L.locator('#toast', { hasText: "couldn't delete its first copy of" });
+  await told.waitFor();
+  assert.match(await told.textContent(), /Waits 0\.txt and Waits 1\.txt|Waits 1\.txt and Waits 0\.txt/);
+  await L.locator('#shares').waitFor({ state: 'hidden' });
+  assert.equal(await records(L, 'shared'), 2);
+  await again(L);
+  await untilStored(L, 'shared', 0);
+  assert.equal(await waits(), '');
+  assert.deepEqual(await names(), ['Waits 0.txt', 'Waits 1.txt']);
+  // They were only copies: what is on offer still arrives.
+  await P.getByRole('button', { name: 'Download Waits 0.txt' }).click();
+  await L.locator('#sent', { hasText: 'delivered to' }).waitFor();
+  passed++;
+});
+
+test('a share without room for a second copy keeps the first one, and removing it deletes that', async () => {
+  await sharesWait();
+  await L.evaluate(() => {
+    const { put } = IDBObjectStore.prototype;
+    IDBObjectStore.prototype.put = function (...args) {
+      if (this.name === 'outbox') throw new DOMException('Full', 'QuotaExceededError');
+      return put.call(this, ...args);
+    };
+    globalThis.asked = [];
+  });
+  await L.locator('.target').first().click();
+  await L.locator('#send-shares').click();
+  await L.locator('#shares').waitFor({ state: 'hidden' });
+  assert.equal(await records(L, 'shared'), 2);
+  await L.getByRole('button', { name: 'Remove Waits 1.txt' }).click();
+  await untilStored(L, 'shared', 1);
+  await again(L);
+  await L.locator('#shares-text', { hasText: 'Waits 0.txt' }).waitFor();
+  assert.doesNotMatch(await waits(), /Waits 1/);
+  passed++;
+});
+
+test('while shares are being sent they can be removed one by one, but not discarded', async () => {
+  await sharesWait();
+  await sendShares({ isHeld: true });
+  assert.ok(await L.locator('#drop-shares').isDisabled());
+  await release();
+  await L.locator('#shares').waitFor({ state: 'hidden' });
+  assert.deepEqual(await names(), ['Waits 0.txt', 'Waits 1.txt']);
+  await untilStored(L, 'shared', 0);
   passed++;
 });
