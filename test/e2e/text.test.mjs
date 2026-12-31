@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { keysFrom, unseal } from '../../public/crypto.js';
-import { PHONE, pairingCode, ready, share, signIn, signOut, startBrowsers } from '../helpers/browser.mjs';
+import { notified, PHONE, pairingCode, ready, share, signIn, signOut, startBrowsers } from '../helpers/browser.mjs';
 import { pushReceiver } from '../helpers/push.mjs';
 import { connect, FRIEND, OWNER, startServer } from '../helpers/server.mjs';
 
@@ -264,7 +264,7 @@ test('the words never reach the server, another device or a notification', async
   const registrationId = await registered;
   await phone.page.goto('about:blank');
   await cdp.send('ServiceWorker.deliverPushMessage', { origin: base, registrationId, data: JSON.stringify(push) });
-  await new Promise((r) => setTimeout(r, 1500));
+  await notified(phone.context);
   await phone.page.goto(base);
   await ready(phone.page);
   const shown = () =>

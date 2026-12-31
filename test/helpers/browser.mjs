@@ -132,6 +132,16 @@ export async function share(page, files, words = {}) {
   ]);
 }
 
+/** Wait until the service worker shows a notification. No page of Ferry may be open before that: then it shows none. */
+export async function notified(context, timeout = 20_000) {
+  for (const end = Date.now() + timeout; Date.now() < end; ) {
+    for (const worker of context.serviceWorkers())
+      if (await worker.evaluate(async () => (await registration.getNotifications()).length).catch(() => 0)) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.fail('The service worker showed no notification');
+}
+
 /** Wait for a download to pass a share of its size. Says what the page shows instead when it doesn't. */
 export async function waitForProgress(page, percent, timeout = 60_000) {
   const end = Date.now() + timeout;
