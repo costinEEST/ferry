@@ -565,11 +565,35 @@ async function clearLeftovers() {
         if (!(await isNeeded(name)) && !ended) await removeFile(own, name);
       }).catch(() => {});
 }
+/** Delete a record that has to go. The first try begins before this returns: if the page closes right after a click,
+    what was removed doesn't come back. Gives whether it worked. */
+async function surely(remove) {
+  for (const pause of [200, 1000, 0]) {
+    try {
+      await remove();
+      return true;
+    } catch (error) {
+      console.info('Not removed:', error);
+      await wait(pause);
+    }
+  }
+  return false;
+}
+const sayNotRemoved = (name) =>
+  toast(`This browser couldn't delete ${name} from its storage. If it is back after a reload, remove it again.`);
+
 async function forget(entry) {
   entry.isForgotten = true;
   inbox.delete(entry.id);
-  await db.remove('inbox', entry.id);
+  const isRemoved = await surely(() => db.remove('inbox', entry.id));
   if (entry.storeAs) removeFile(folder, entry.storeAs); // nobody waits for it: it can take a while
+  return isRemoved;
+}
+/** Someone doesn't want it here any more. */
+async function clear(entry) {
+  const isRemoved = await forget(entry);
+  render();
+  if (!isRemoved) sayNotRemoved(labelOf(entry.item, hideWords));
 }
 
 /** Drop what is older than a day while the page stays open. Transfers under way may finish first. */
@@ -699,8 +723,9 @@ async function offer(things, to) {
   // Keep a copy so the offer survives closing the page. If there's no room, it lasts while the page is open.
   for (const item of items) {
     try {
+      // Removed while the ones before it were being stored. Later than this, removing it comes after storing it.
+      if (!ended && !outbox.includes(item)) continue;
       await saveItem(item);
-      if (!ended && !outbox.includes(item)) await db.remove('outbox', item.id);
     } catch {
       item.unsaved = true;
     }
@@ -745,16 +770,17 @@ async function loadShares() {
   if (hasUnread()) tryLater();
 }
 
-async function dropShare(id) {
+function dropShare(id) {
   unstored = unstored.filter((share) => share.id !== id);
-  await removeShare(id);
+  return surely(() => removeShare(id));
 }
 
 /** The user or time decided against it, so its archive goes too, unless it is on offer already. */
 async function discardShare(share) {
-  await dropShare(share.id);
-  if (!share.storeAs || share.account !== account.id) return;
+  const isRemoved = await dropShare(share.id);
+  if (ended || !share.storeAs || share.account !== account.id) return isRemoved;
   if (!outbox.some((item) => item.storeAs === share.storeAs)) await removeFile(folder, share.storeAs);
+  return isRemoved;
 }
 
 async function sendShares(list, to) {
@@ -787,11 +813,13 @@ async function sendShares(list, to) {
 async function moveToOutbox(list, to) {
   const { items, refused } = await offer(list, to);
   const accepted = list.filter((share) => !refused.includes(share));
-  for (const [i, item] of items.entries()) {
-    if (item.unsaved)
-      item.share = accepted[i].id; // no room for a second copy, so the first one has to stay
-    else await dropShare(accepted[i].id);
-  }
+  await Promise.all(
+    items.map(async (item, i) => {
+      if (item.unsaved && (ended || outbox.includes(item)))
+        item.share = accepted[i].id; // no room for a second copy, so the first one has to stay
+      else await dropShare(accepted[i].id);
+    }),
+  );
 }
 
 /** Shared while signed in: the user has just picked Ferry, so send it where they want their shares to go. */
@@ -831,8 +859,10 @@ $('send-shares').onclick = async () => {
   }
 };
 $('drop-shares').onclick = async () => {
-  for (const share of shares) if (!ended) await discardShare(share);
+  const removed = await Promise.all(shares.map(discardShare)); // all begin now, in case the page closes
+  if (ended) return;
   await loadShares();
+  if (removed.includes(false)) toast("This browser couldn't delete everything. What is left still waits here.");
 };
 
 /** A page that was opened before an update, and doesn't understand a list in parts. */
@@ -915,15 +945,19 @@ function onGot({ detail: { from, item: id, same } }) {
 }
 
 async function removeSent(item) {
-  outbox = outbox.filter((i) => i !== item);
+  outbox = outbox.filter((i) => i !== item); // from here on a request for it is refused
+  const removing = dropCopies(item); // before the page is drawn and the others are told, which can take a while
   render();
   shareOutbox();
-  await dropCopies(item);
+  if (!(await removing)) sayNotRemoved(labelOf(item, hideWords));
 }
 async function dropCopies(item) {
-  await db.remove('outbox', item.id);
-  if (item.share) await dropShare(item.share);
+  const removed = await Promise.all([
+    surely(() => db.remove('outbox', item.id)),
+    item.share ? dropShare(item.share) : true,
+  ]);
   if (item.storeAs) await removeFile(folder, item.storeAs);
+  return !removed.includes(false);
 }
 
 /* ---------- folders ----------
@@ -1416,7 +1450,8 @@ function cancel(entry) {
   setTimeout(
     () =>
       inbox.get(id) === entry && // or the other device has withdrawn it meanwhile
-      forget(entry).then(() => {
+      forget(entry).then((isRemoved) => {
+        if (!isRemoved) sayNotRemoved(labelOf(item, hideWords));
         // Removing it can take a while. Meanwhile it can be withdrawn, or be here again from a new list.
         if (wasOffered && !ended && offeredBy.get(peer)?.has(id) && !inbox.has(id))
           inbox.set(id, { id, peer, from, item, state: 'offered', have: 0, at: Date.now() });
@@ -1843,7 +1878,7 @@ function render() {
         buttons = [main('Try again', () => tryAgain(entry)), plain('Cancel', () => cancel(entry))];
       }
       if (state === 'saved') {
-        const clear = plain('Clear', () => forget(entry).then(render));
+        const clear = plain('Clear', () => clear(entry));
         if (entry.isUnread) {
           text.textContent = `${facts}. It has arrived, but can’t be read right now.`;
           text.classList.add('problem');
@@ -1924,7 +1959,7 @@ function textArrival(entry, entries, isNext) {
         ),
       plain('Copy', () => copyText(entry)),
       !isOnlyLink && plain('Save as .txt', () => handOver(textFile(entry.text))),
-      plain('Clear', () => forget(entry).then(render)),
+      plain('Clear', () => clear(entry)),
     ),
   );
 }

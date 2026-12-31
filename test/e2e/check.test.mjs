@@ -64,6 +64,7 @@ before(async () => {
       if (globalThis.slowRemoval?.includes(this.name) && (this.name === 'inbox' || key === 'account')) goOn();
       return request;
     };
+    IDBTransaction.prototype.commit = () => {}; // or `goOn` couldn't keep it open
     globalThis.unreadable = 0; // so many times
     const { getFile } = FileSystemFileHandle.prototype;
     FileSystemFileHandle.prototype.getFile = async function () {

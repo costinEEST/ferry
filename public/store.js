@@ -17,13 +17,17 @@ import { wait } from './utils.js';
 
 function database(name, stores) {
   let opening;
+  let opened;
   const open = () => {
     opening ??= new Promise((resolve, reject) => {
       const request = indexedDB.open(name, 1);
       request.onupgradeneeded = () => {
         for (const [store, options] of Object.entries(stores)) request.result.createObjectStore(store, options);
       };
-      request.onsuccess = () => resolve(request.result);
+      request.onsuccess = () => {
+        opened = request.result;
+        resolve(opened);
+      };
       request.onerror = () => {
         opening = undefined;
         reject(request.error);
@@ -33,9 +37,9 @@ function database(name, stores) {
   };
   const run = (store, mode, action) => transact(store, mode, (tx) => action(tx.objectStore(store)));
   /** One transaction: all of it happens or none, and nothing else gets in between. Gives the `result` of what
-      `action` returns, read when everything is done. */
+      `action` returns, read when everything is done. Once the database is open, it begins before this returns. */
   async function transact(names, mode, action) {
-    const tx = (await open()).transaction(names, mode);
+    const tx = (opened ?? (await open())).transaction(names, mode);
     const request = action(tx);
     return new Promise((resolve, reject) => {
       tx.oncomplete = () => resolve(request.result);
@@ -43,13 +47,20 @@ function database(name, stores) {
       tx.onabort = () => reject(tx.error ?? new DOMException('Aborted', 'AbortError'));
     });
   }
+  /** One change. A page that closes takes back what it has not committed, so that is done without waiting. */
+  const change = (store, action) =>
+    run(store, 'readwrite', (s) => {
+      const request = action(s);
+      s.transaction.commit?.();
+      return request;
+    });
   return {
     name,
     transact,
     get: (store, key) => run(store, 'readonly', (s) => s.get(key)),
     all: (store) => run(store, 'readonly', (s) => s.getAll()),
-    put: (store, value, key) => run(store, 'readwrite', (s) => (key === undefined ? s.put(value) : s.put(value, key))),
-    remove: (store, key) => run(store, 'readwrite', (s) => s.delete(key)),
+    put: (store, value, key) => change(store, (s) => (key === undefined ? s.put(value) : s.put(value, key))),
+    remove: (store, key) => change(store, (s) => s.delete(key)),
     /** Remove a value only if it is still the one we expect. */
     removeIf: (store, key, expected) =>
       run(store, 'readwrite', (s) => {
@@ -120,7 +131,9 @@ export async function claimShares(shares, accountId) {
 export const removeShare = (id) =>
   withShares('readwrite', (files, kv) => {
     files.delete(id);
-    return kv.delete(ownerKey(id));
+    const request = kv.delete(ownerKey(id));
+    files.transaction.commit?.();
+    return request;
   });
 
 const accounts = new Map();
