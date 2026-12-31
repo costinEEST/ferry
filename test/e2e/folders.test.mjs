@@ -39,7 +39,7 @@ before(async () => {
   await phone.page.goto(`${server.base}/#pair=${code}`);
   await signIn(phone.page);
   await ready(phone.page);
-  await laptop.page.locator('#status', { hasText: 'connected' }).waitFor();
+  await laptop.page.locator('#status', { hasText: 'online' }).waitFor();
 });
 after(async () => {
   await browsers?.stop(passed < 17);
@@ -191,7 +191,7 @@ test('a dropped folder arrives as an archive with everything in it, and a file n
 
   await laptop.page.reload();
   await sentRow(laptop.page, 'Vacanță 2026.zip').waitFor();
-  await laptop.page.locator('#status', { hasText: 'connected' }).waitFor();
+  await laptop.page.locator('#status', { hasText: 'online' }).waitFor();
   const archive = await download(phone.page, 'Vacanță 2026.zip');
   const out = join(unzip(archive), 'Vacanță 2026');
   assert.deepEqual(tree(out), tree(root));
@@ -201,9 +201,7 @@ test('a dropped folder arrives as an archive with everything in it, and a file n
   const listing = execFileSync('unzip', ['-v', archive], { encoding: 'utf8' });
   assert.match(listing, /Stored.*photo\.jpg/);
   assert.match(listing, /Defl.*notes\.txt/);
-  await sentRow(laptop.page, 'Vacanță 2026.zip')
-    .filter({ hasText: /delivered to .+ \(checked\)/ })
-    .waitFor();
+  await sentRow(laptop.page, 'Vacanță 2026.zip').filter({ hasText: 'delivered to' }).locator('.verified').waitFor();
   await tidy();
   passed++;
 });
@@ -330,7 +328,7 @@ test('a folder goes only where the page said, and waits when that device was rem
   await untilStored(page, 2);
   await page.reload();
   await page.locator('#shares-text', { hasText: 'Private.zip and Private.zip' }).waitFor();
-  await page.locator('#status', { hasText: 'connected' }).waitFor();
+  await page.locator('#status', { hasText: 'online' }).waitFor();
   assert.ok(await page.locator('#send-shares').isDisabled());
   await untilStored(page, 2);
   await page.locator('.target', { hasText: 'All devices' }).click();
@@ -481,7 +479,7 @@ test('an archive that cannot be read for a moment is kept, and still arrives', a
   await page.getByRole('button', { name: 'Remove Also kept.zip' }).click();
   await untilStored(page, 1);
 
-  await page.locator('#status', { hasText: 'connected' }).waitFor();
+  await page.locator('#status', { hasText: 'online' }).waitFor();
   await phone.page.getByRole('button', { name: 'Download Kept.zip' }).click();
   await phone.page.getByText('can’t read this file right now. What has arrived is kept').waitFor();
   const downloading = phone.page.waitForEvent('download');
@@ -504,7 +502,7 @@ test('the same while it waits under “Not sent yet”, and one that is really g
   await storageWorks(page, false);
   await page.reload();
   await page.locator('#shares-text', { hasText: 'Waiting.zip can’t be read right now' }).waitFor();
-  await page.locator('#status', { hasText: 'connected' }).waitFor();
+  await page.locator('#status', { hasText: 'online' }).waitFor();
   await page.waitForTimeout(300);
   assert.deepEqual([await records(page), (await stored(page)).length], [1, 1]);
   await page.locator('.target', { hasText: 'All devices' }).click();

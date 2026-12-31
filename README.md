@@ -170,17 +170,19 @@ The destination never gets wider by itself. When a share for one device expires 
 
 ### Know that a file arrived whole
 
-When everything has arrived, both devices compare the file. For a moment the page says "Checking…", then the device that received it shows "Identical to the original", and the one that sent it shows "(checked)" after the other's name. You don't have to do anything.
+When everything has arrived, both devices compare the file. For a moment the page says "Checking…". Then the device that received it shows "✓ Verified — identical to the original" in green under the file, and the one that sent it shows "✓ Verified". If you sent it to several devices, it says which: "✓ Verified on Android phone and Tablet". Both stay for as long as the file is in the list. You don't have to do anything.
 
 If the copy is not identical, Ferry throws it away and gets the file once more from the start. If that fails too, it stops and says so, also after you reload the page, until you press **Try again**. A copy that failed the check is never saved to your downloads.
 
-"Not checked" means that the other device still has a page open from before version 1.6. The file arrived as it always did. Reload Ferry there to have the next one compared.
+"Not verified" means that the other device still has a page open from before version 1.6. The file arrived as it always did. Reload Ferry there to have the next one compared.
 
 ### See how your devices are connected
 
+"Android phone online" at the top means that Ferry is open there and that both devices reach Ferry's server. It doesn't promise a direct connection: Ferry makes one for each transfer and closes it again.
+
 While a file moves, a line under it shows the way it takes and how fast: "Direct, likely same network, 38 MB/s, about 2 min left".
 
-Open **Connection details** on the page for more. For each of your other devices it shows whether Ferry is open there, the last connection, its delay and speed, and what went wrong last. **Test connection** connects to a device that has Ferry open, sends five tiny messages and closes again. It touches no files and needs no other step on that device.
+Open **Connection details** on the page for more. For each of your other devices it shows whether Ferry is open there, whether the last direct connection worked and when, its delay and speed, and what went wrong last. **Test connection** connects to a device that has Ferry open, sends five tiny messages and closes again. It touches no files and needs no other step on that device.
 
 **Copy details** puts all of this on the clipboard as plain text, for a bug report.
 
@@ -250,7 +252,7 @@ sequenceDiagram
 |---|---|
 | Only the header, and an empty page | The browser has files of two versions. This could happen just after an update, up to version 1.6.1. Press Cmd+Shift+R, or Ctrl+Shift+R on Windows and Linux. On a phone, reload once version 1.6.2 or newer is live. Don't clear the site's data: that deletes the pairing. |
 | "Ferry couldn't start" | It already tried to get all of its files again. Wait a minute, then press **Try again**. Nothing that is stored on this device is lost. |
-| "No direct connection could be made" | Use the same Wi-Fi or hotspot on both devices, not guest Wi-Fi. If Ferry suggests it, open **Connection details** and choose **Allow local connections** on both. See below for why it asks for the microphone. |
+| "No direct connection could be made" | Use the same Wi-Fi or hotspot on both devices, not guest Wi-Fi. If a browser hides the device's address, Ferry says so under the file and names the device where you have to press **Allow local connections**. See below for why it asks for the microphone. |
 | "The other device didn't answer" | Its page is probably asleep. Look at Ferry there with the screen on, or reload it. |
 | "This device lost its connection to Ferry's server" | It may only have been for a moment, while the devices were finding each other through the server. Try again. If it happens again, check the internet connection on this device. |
 | "The connection ended early" | Someone cancelled it, or a device went to sleep or changed networks. Keep Ferry open and the screen on, then try again. A file continues where it stopped. |
@@ -259,7 +261,7 @@ sequenceDiagram
 | "This browser couldn't delete…" | It is no longer offered or shown, but its record is still in this browser. Ferry tried three times. If it is back after a reload, remove it again. |
 | "This browser couldn't delete its first copy of…" | A file from the share menu is on offer, but the copy that waited is still in this browser. Ferry deletes it when it opens again, or when you remove the file. |
 | "This browser couldn't store…" | Free some space on this device, then press **Try again**. Ferry starts no download that it can't keep a record of, so that it never fetches a file again and again. |
-| "Not checked, the other device has an older Ferry" | The file arrived, but the page on the other device is from before version 1.6. Reload it there. |
+| "Not verified. The other device has an older Ferry." | The file arrived, but the page on the other device is from before version 1.6. Reload it there. |
 | "… has an older Ferry now, which can't check this file" | The download began with a check, so Ferry doesn't finish it without one. Reload Ferry on the other device. Or cancel, and download the file again without a check. |
 | "Ferry is not open there any more" | Open Ferry on the other device. |
 | "Ferry needs a reload there" | The page on the other device is from before version 1.5. Reload it. |
@@ -274,7 +276,18 @@ sequenceDiagram
 | "Your sign-in changed" | Someone signed in or out in another tab, or your sign-in ended. Reload to continue. |
 | "Pair this device" | Scan the QR code from a paired device. If you have none left, choose **Start again with a new code**. |
 
-**Why the microphone?** Browsers hide a device's local address from web pages, and on some networks that stops the connection. They reveal it to pages that may use the microphone. Ferry turns the microphone off at once and records nothing.
+**Why the microphone?** Browsers hide a device's local address from web pages, and on some networks that stops the connection. They reveal it to pages that may use the microphone. Ferry asks only when you press **Allow local connections**, turns the microphone off at once and records nothing.
+
+One of the two devices can be enough, because the other one then finds it. How long it lasts depends on the browser:
+
+| Browser | When it shows the address |
+|---|---|
+| Chrome, Edge | As long as the permission lasts. "Only this time" ends some time after you leave the page |
+| Firefox | Only if it remembers the permission. Allow the microphone for good in the question |
+| Safari | Until you reload or close the page. Then press the button again |
+
+If the microphone is blocked for Ferry, the browser doesn't ask any more. Change it in the browser's settings for this site.
+
 
 ## Privacy and security
 
@@ -384,7 +397,7 @@ npm run test:e2e                  # browser tests, about nine minutes
 |---|---|
 | `test/unit` | The fingerprint of a file, the rules for folders, offers, shares and expiry, encryption, sessions, storage for each account |
 | `test/server` | The real Worker and Durable Object: access rules, accounts kept apart, pairing, limits, push |
-| `test/e2e` | Separate browsers as separate devices: accounts, the share menu, text and links, folders (the zip files are opened with `unzip`), connection details and tests, comparing files that were damaged, resumed or interrupted, data between this version's page and that of 1.2.0, a browser that updates from 1.2.0 with its service worker and stored data, updates in which old files are mixed with new ones, a large file that is cut off and resumes, notifications, blocked networks |
+| `test/e2e` | Separate browsers as separate devices: accounts, the share menu, text and links, folders (the zip files are opened with `unzip`), what the page says about compared files, devices and failed connections, connection details and tests, comparing files that were damaged, resumed or interrupted, data between this version's page and that of 1.2.0, a browser that updates from 1.2.0 with its service worker and stored data, updates in which old files are mixed with new ones, a large file that is cut off and resumes, notifications, blocked networks |
 
 GitHub and the push service are replaced by stand-ins, so the tests need no keys. GitHub Actions runs everything on each pull request and on `main`.
 

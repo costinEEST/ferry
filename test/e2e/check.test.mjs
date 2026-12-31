@@ -125,7 +125,7 @@ before(async () => {
   await P.goto(`${server.base}/#pair=${await pairingCode(L)}`);
   await signIn(P);
   await ready(P);
-  await L.locator('#status', { hasText: 'connected' }).waitFor();
+  await L.locator('#status', { hasText: 'online' }).waitFor();
 });
 after(async () => {
   await browsers?.stop(passed < TESTS);
@@ -149,8 +149,11 @@ const checking = async (name) => {
   await L.locator('#sent .detail', { hasText: 'Checking…' }).waitFor();
 };
 const arrived = async (name) => {
-  await arrival(name).locator('.detail', { hasText: 'in your downloads. Identical to the original.' }).waitFor();
-  await L.locator('#sent li', { hasText: name }).getByText('delivered to Android phone (checked)').waitFor();
+  await arrival(name).locator('.detail', { hasText: 'in your downloads' }).waitFor();
+  await arrival(name).locator('.verified', { hasText: 'Verified — identical to the original' }).waitFor();
+  const sent = L.locator('#sent li', { hasText: name });
+  await sent.locator('.detail', { hasText: 'delivered to Android phone' }).waitFor();
+  await sent.locator('.verified', { hasText: 'Verified' }).waitFor();
 };
 const moved = () => L.evaluate(() => globalThis.bytes);
 const openAgain = async (page) => {
@@ -334,7 +337,8 @@ async function failsTwice(name, data) {
   assert.equal(await moved(), 2 * data.length);
   assert.equal(downloads, 0);
   await nothingStored();
-  assert.equal(await L.getByText('(checked)').count(), 0);
+  assert.equal(await L.locator('.verified').count(), 0);
+  assert.equal(await P.locator('.verified').count(), 0);
   P.off('download', count);
 }
 
@@ -379,7 +383,7 @@ const wrongPrint = (yes) =>
 /** Both pages have met again, and the phone has seen the list. */
 async function meetAgain() {
   await openAgain(P);
-  await P.locator('#status', { hasText: 'connected' }).waitFor();
+  await P.locator('#status', { hasText: 'online' }).waitFor();
   await offer(`Met ${Math.random()}.txt`, 1);
 }
 /** How often the phone has asked for a file, by the laptop's count of connections it answered. */
@@ -684,7 +688,7 @@ test('signing out while a wrong copy is being noted finishes that first, but nev
     await P.goto(server.base);
     await signIn(P);
     await ready(P);
-    await P.locator('#status', { hasText: 'connected' }).waitFor();
+    await P.locator('#status', { hasText: 'online' }).waitFor();
   };
   for (const [name, slow, isOther] of [
     ['Slow.bin', 1500],
@@ -737,7 +741,7 @@ const laptopIs = (what) =>
     localStorage.isOld = isOld ? 'yes' : '';
   }, what);
 const total = () => L.evaluate(() => Number(localStorage.total ?? 0));
-const both = () => Promise.all([L, P].map((page) => page.locator('#status', { hasText: 'connected' }).waitFor()));
+const both = () => Promise.all([L, P].map((page) => page.locator('#status', { hasText: 'online' }).waitFor()));
 const isWaiting = (name) => arrival(name).getByText('has an older Ferry now, which can’t check this file').waitFor();
 const records = () => P.evaluate(async () => (await ferry()).db.all('inbox'));
 /** Everything the phone's browser was given to download. */
@@ -788,7 +792,7 @@ test('a copy that has to be compared is never taken from a device that can not c
   assert.equal(downloads.got.length, 0);
   const [download] = await Promise.all([P.waitForEvent('download'), tryAgain(name)]);
   assert.equal(await contentOf(download), sha(data));
-  await arrival(name).getByText('Not checked, the other device has an older Ferry.').waitFor();
+  await arrival(name).getByText('Not verified. The other device has an older Ferry.').waitFor();
   await removeAll();
 
   // A part, begun with a check. Cancel, and it can be had without one.
@@ -1254,7 +1258,7 @@ test('a device is no longer said to be moving when only a replaced transfer is s
   assert.equal(await contentOf(download), sha(data));
   await arrived('Replaced.bin');
   await L.waitForTimeout(1200);
-  assert.match(await result.textContent(), /worked$/);
+  assert.match(await result.textContent(), /^Direct connection worked/);
   // Another file to the same device still counts, also when the old one ends.
   await L.evaluate(() => {
     globalThis.holds = ['end'];
@@ -1268,7 +1272,7 @@ test('a device is no longer said to be moving when only a replaced transfer is s
   assert.equal(await result.textContent(), 'Moving now');
   await Promise.all([P.waitForEvent('download'), L.evaluate(() => globalThis.held[1]())]);
   await arrived('Another.bin');
-  assert.match(await result.textContent(), /worked$/);
+  assert.match(await result.textContent(), /^Direct connection worked/);
   await removeAll();
   await openAgain(L);
   passed++;
@@ -1308,7 +1312,7 @@ test('an older transfer of the same file that is still ending does not change wh
   assert.equal(await contentOf(download), sha(data));
   await arrived('Again.bin');
   await details(L);
-  assert.match(await L.locator('#connections dd').last().textContent(), /worked$/);
+  assert.match(await L.locator('#connections dd').last().textContent(), /^Direct connection worked/);
   await removeAll();
   await openAgain(L);
   passed++;
@@ -1467,16 +1471,16 @@ test('a slow check on either side takes its time, but silence ends it', async ()
 });
 
 test('a confirmation that was missed comes again, and says whether the file was compared', async () => {
-  for (const [name, more, text] of [
-    ['Missed.bin', { isChecked: true }, /delivered to Android phone \(checked\)$/],
-    ['Older.bin', {}, /delivered to Android phone$/],
+  for (const [name, more, there, here] of [
+    ['Missed.bin', { isChecked: true }, '✓ Verified', '✓ Verified — identical to the original'],
+    ['Older.bin', {}, 'Not verified'], // on the phone nothing: not known, and not a failure
   ]) {
     const data = await offer(name, 10);
     await interrupted(name, data, { state: 'saved', ...more });
-    await L.locator('#sent .detail', { hasText: text }).waitFor();
+    await L.locator('#sent .detail', { hasText: /delivered to Android phone$/ }).waitFor();
+    assert.deepEqual(await L.locator('#sent .proof').allTextContents(), [there]);
     await arrival(name).locator('.detail', { hasText: 'in your downloads' }).waitFor();
-    assert.equal(await arrival(name).getByText('Identical').count(), more.isChecked ? 1 : 0);
-    assert.equal(await arrival(name).getByText('Not checked').count(), 0, 'not known, and not a failure');
+    assert.deepEqual(await arrival(name).locator('.proof').allTextContents(), here ? [here] : []);
     await removeAll();
   }
   passed++;
@@ -1489,7 +1493,8 @@ test('signing out during the check ends it, without an error in any browser', as
   await checking('Signed out.bin');
   await signOut(P);
   await L.locator('#sent .way').waitFor({ state: 'detached' });
-  assert.equal(await L.getByText('(checked)').count(), 0);
+  assert.equal(await L.locator('.verified').count(), 0);
+  assert.equal(await P.locator('.verified').count(), 0);
   assert.deepEqual(browsers.problems, []);
   passed++;
 });

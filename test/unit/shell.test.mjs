@@ -73,3 +73,24 @@ test('the comparison after a deploy works in a folder with spaces and accents in
   files['/sub folder/b c.js'] = 'old';
   assert.deepEqual(await look(url, once), [join('sub folder', 'b c.js')]);
 });
+
+test('the words about a comparison are easy to read in both colour modes', () => {
+  const css = read('public/style.css');
+  const colour = (name) => {
+    const [, light, dark] = new RegExp(`--${name}: light-dark\\((#\\w{6}), (#\\w{6})\\)`).exec(css);
+    return [light, dark];
+  };
+  const brightness = (hex) => {
+    const [r, g, b] = [1, 3, 5].map((i) => {
+      const part = Number.parseInt(hex.slice(i, i + 2), 16) / 255;
+      return part <= 0.04045 ? part / 12.92 : ((part + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  for (const name of ['good', 'quiet'])
+    for (const [mode, hex] of colour(name).entries()) {
+      const [darker, lighter] = [brightness(hex), brightness(colour('water')[mode])].sort((a, b) => a - b);
+      const contrast = (lighter + 0.05) / (darker + 0.05);
+      assert.ok(contrast >= 4.5, `${name}, ${mode ? 'dark' : 'light'}: ${contrast.toFixed(2)}`);
+    }
+});

@@ -65,7 +65,7 @@ test('a second account on the same browser starts empty, and the first finds its
   await other.page.goto(`${base}/#pair=${await pairingCode(page)}`);
   await signIn(other.page);
   await ready(other.page);
-  await page.locator('#status', { hasText: 'connected' }).waitFor();
+  await page.locator('#status', { hasText: 'online' }).waitFor();
   await page.setInputFiles('#picker', file('from-friend.txt'));
   await other.page.locator('#arrivals .name').first().waitFor();
   assert.deepEqual(await other.page.locator('#arrivals .name').allTextContents(), ['from-friend.txt']);
