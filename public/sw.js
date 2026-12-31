@@ -2,11 +2,11 @@
 import { unseal } from './crypto.js';
 import { deviceDb, openAccount, shareChoice } from './store.js';
 import { describeNews, joinShared, textToSend } from './text.js';
-import { toBase64Url } from './utils.js';
+import { hasRightType, toBase64Url } from './utils.js';
 
 /* `npm run stamp` writes the name and the fingerprints. The name comes from all fingerprints and the headers
    in _headers together, so each set of files has a cache of its own. */
-const CACHE = 'ferry-YfaZYhuL2pHjLu0a';
+const CACHE = 'ferry-lb0hSiGR3FdZEr6M';
 /** What the page needs offline, with the fingerprint of each file. */
 const SHELL = {
   '/': 'NL84mNO58dCMtqfTR7hLOibTacHVjhOEaD2UJs-kZJ8',
@@ -18,7 +18,7 @@ const SHELL = {
   '/queue.js': 'D0UnD8s4vps0N7nWWFaK9TvcA7EycsJZ-hYuIkr2q-8',
   '/store.js': 'MuVIpxFrmvZVQFcojRmWFVo4ALw_OUuZpqV-xjyi4Ng',
   '/text.js': 'xsla94hJ0aoybnOH8MwepwCPR0MXdrX26sTHj4ggLHE',
-  '/utils.js': 'XZ2lf25Js5AKOuI8_YahMDqxsysSfVoxrmMl7ifpJC4',
+  '/utils.js': 'tLJ5bQfpESHbdoQz4MYnBcauNqcz904Xf0vCu4B0Bu0',
   '/hub.js': 'TBoZTIs7b2_fXh-BQf7DWQ4OpTVXvJ4B0Zbh2rt7vRg',
   '/transfer.js': 'U4KDVlV4GH0itf6NY-Xy1FLzOn9OTcDsa9yE7lXOyUM',
   '/connection.js': 'OZEDruVv7AVtmHxC7L9NtCou5y-ydCQMgAyBD2KHiF4',
@@ -35,18 +35,9 @@ const SHELL = {
   '/icons/badge.png': '7Cy83AuTfbIac_UoxRWvd3N-y3DJBFU2KxQqXw4KLIc',
 };
 
-/** A browser runs no script that comes as plain text, so the right bytes alone are not enough. */
-const TYPES = {
-  js: /^(text|application)\/(x-)?javascript\b/,
-  css: /^text\/css\b/,
-  webmanifest: /^application\/(manifest\+)?json\b/,
-  woff2: /^(font|application)\//,
-  png: /^image\/png\b/,
-};
 async function isRight(path, response) {
   if (!response?.ok || response.redirected) return false;
-  const type = path === '/' ? /^text\/html\b/ : TYPES[path.split('.').at(-1)];
-  if (!type.test(response.headers.get('Content-Type') ?? '')) return false;
+  if (!hasRightType(path, response.headers.get('Content-Type'))) return false;
   return toBase64Url(await crypto.subtle.digest('SHA-256', await response.clone().arrayBuffer())) === SHELL[path];
 }
 /** Just after an update the network can still give out an old file. Then this fails before anything is kept, the

@@ -13,16 +13,35 @@ export async function startEdge(server, oldFiles) {
   const edge = {
     isOld: false, // the whole site is the older version
     stale: {}, // path -> { body, times, etag, type }: old files next to the current ones
-    delay: {}, // path -> ms
+    held: {}, // path -> what hold() gave
     isDown: false,
     visits: 0,
+  };
+  /** No answer for this path until `release()`. `asked` is there once someone asks. */
+  edge.hold = (path) => {
+    const held = {};
+    held.asked = new Promise((resolve) => {
+      held.isAsked = resolve;
+    });
+    held.untilReleased = new Promise((resolve) => {
+      held.release = () => {
+        delete edge.held[path];
+        resolve();
+      };
+    });
+    edge.held[path] = held;
+    return held;
   };
   const sockets = new Set();
   const proxy = createServer(async (q, r) => {
     const { pathname } = new URL(q.url, 'http://x');
     if (edge.isDown) return q.socket.destroy();
     if (pathname === '/' && q.headers.accept?.includes('text/html')) edge.visits++; // also through a service worker
-    if (edge.delay[pathname]) await new Promise((resolve) => setTimeout(resolve, edge.delay[pathname]).unref());
+    const held = edge.held[pathname];
+    if (held) {
+      held.isAsked();
+      await held.untilReleased;
+    }
     const name = pathname === '/' ? 'index.html' : pathname.slice(1);
     const file = new URL(name, oldFiles);
     const stale = edge.stale[pathname];

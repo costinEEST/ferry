@@ -27,23 +27,41 @@ after(async () => {
   await edge?.stop();
   await server?.stop();
 });
-/** A browser of its own. Long pauses are short in it. */
-async function visitor(name, { signsIn = false } = {}) {
-  Object.assign(edge, { isOld: false, stale: {}, delay: {}, isDown: false, visits: 0 });
+/** A browser of its own. Long pauses are short in it, or with `stopsClock` they end only with `endPause`. */
+async function visitor(name, { signsIn = false, stopsClock = false } = {}) {
+  Object.assign(edge, { isOld: false, stale: {}, held: {}, isDown: false, visits: 0 });
   const it = await browsers.device(name);
-  await it.context.addInitScript(() => {
-    const { setTimeout } = globalThis;
+  await it.context.addInitScript((stopsClock) => {
+    const { setTimeout, clearTimeout } = globalThis;
+    const waiting = new Map(); // id -> [ms, what comes then]
     globalThis.setTimeout = (f, ms, ...more) => {
       if (ms >= 1000) localStorage.pauses = `${localStorage.pauses ?? ''} ${ms}`;
-      return setTimeout(f, { 10000: 1000, 20000: 500, 30000: 1500 }[ms] ?? ms, ...more);
+      if (!stopsClock || ![1000, 10_000, 30_000].includes(ms))
+        return setTimeout(f, { 10000: 1000, 20000: 500, 30000: 1500 }[ms] ?? ms, ...more);
+      const id = setTimeout(() => {}, 0);
+      waiting.set(id, [ms, f]);
+      return id;
     };
-  });
+    globalThis.clearTimeout = (id) => {
+      waiting.delete(id);
+      clearTimeout(id);
+    };
+    globalThis.endPause = (ms) => {
+      const [id, [, f]] = [...waiting].find(([, [each]]) => each === ms) ?? [0, []];
+      if (!f) return false;
+      waiting.delete(id);
+      f();
+      return true;
+    };
+  }, stopsClock);
   if (!signsIn) await useCache(it.context);
   return it;
 }
 /** While Playwright stands in for a page, here GitHub's, the browser uses no cache. These tests are about the cache. */
 const useCache = (context) => context.unrouteAll();
 const welcome = (page) => page.getByRole('link', { name: 'Sign in with GitHub' }).waitFor();
+/** The page waits for so long: let that time be over now. */
+const endPause = (page, ms) => page.waitForFunction((ms) => globalThis.endPause(ms), ms);
 const problem = (page) => page.locator('#view-loading [role=alert]');
 const cacheNames = (page) => page.evaluate(() => caches.keys());
 const until = async (page, what, isRight) => {
@@ -186,10 +204,12 @@ test('when repairing does not help, the page says so and stops trying', async ()
 
 test('a slow connection is not taken for a broken page', async () => {
   const { page, close } = await visitor('slow');
-  edge.delay = { '/constants.js': 4000 };
+  const constants = edge.hold('/constants.js');
   await page.goto(edge.base, { waitUntil: 'commit' });
+  await constants.asked;
   await page.waitForTimeout(3000);
   assert.ok(await isEmpty(page));
+  constants.release();
   await welcome(page);
   assert.equal(edge.visits, 1);
   await close();
@@ -290,7 +310,7 @@ test('Try again works each time without a connection, and without a memory for t
 });
 
 test('a page that works with an older app.js is left alone, with what is being written in it', async () => {
-  const { page, context, close } = await visitor('older app', { signsIn: true });
+  const { page, context, close } = await visitor('older app', { signsIn: true, stopsClock: true });
   server.outside.github = { id: 500, login: 'writer' }; // the first device of its account, so there is nothing to pair
   await page.goto(edge.base);
   await signIn(page);
@@ -303,26 +323,36 @@ test('a page that works with an older app.js is left alone, with what is being w
   await page.reload();
   await page.getByRole('button', { name: 'Send text or a link' }).click();
   await page.locator('#text').fill('A draft');
-  await page.waitForTimeout(3000);
+  await endPause(page, 10_000);
+  await page.waitForTimeout(1500);
   assert.equal(edge.visits, 1);
   assert.equal(await page.locator('#text').inputValue(), 'A draft');
   await close();
   passed++;
 });
 
-for (const [when, delay] of [
-  ['before its repair begins', { '/api/me': 500 }],
-  // Then the repair is waiting for this file when the page is there.
-  ['while it is being repaired', { '/api/me': 1800, '/sw.js': 3000 }],
-])
+for (const when of ['before its repair begins', 'while it is being repaired'])
   test(`a page of an older app.js that starts ${when} is left alone too`, async () => {
-    const { page, close } = await visitor(when);
+    const { page, close } = await visitor(when, { stopsClock: true });
     edge.stale = { '/app.js': { body: readFileSync(new URL('app.js', OLD)), times: Number.POSITIVE_INFINITY } };
-    edge.delay = delay;
+    const start = edge.hold('/api/me');
+    const repair = edge.hold('/sw.js');
     await page.goto(edge.base);
-    if (delay['/sw.js']) await page.locator('#view-loading', { hasText: 'Getting the newest Ferry' }).waitFor();
-    await welcome(page);
-    await page.waitForTimeout(3500);
+    await start.asked;
+    if (when === 'while it is being repaired') {
+      await endPause(page, 10_000);
+      await page.locator('#view-loading', { hasText: 'Getting the newest Ferry' }).waitFor();
+      await repair.asked;
+      start.release();
+      await welcome(page);
+      repair.release();
+    } else {
+      start.release();
+      await welcome(page);
+      await endPause(page, 10_000);
+      repair.release();
+    }
+    await page.waitForTimeout(1500);
     assert.equal(edge.visits, 1);
     assert.equal(await page.locator('#view-loading').textContent(), '');
     assert.equal(await page.evaluate(() => sessionStorage.length), 0);
@@ -331,14 +361,21 @@ for (const [when, delay] of [
   });
 
 test('a repair that gets no answer ends, and can be started again', async () => {
-  const { page, close } = await visitor('no answer');
-  edge.stale = { '/constants.js': { body: STALE, times: 1 } };
-  edge.delay = { '/sw.js': 6000 }; // only the repair asks for it, as no other script runs
+  const { page, close } = await visitor('no answer', { stopsClock: true });
+  // Wrong until this test says otherwise, and stuck: only the repair asks for sw.js, as no other script runs.
+  edge.stale = { '/constants.js': { body: STALE, times: Number.POSITIVE_INFINITY } };
+  const stuck = edge.hold('/sw.js');
   await page.goto(edge.base);
+  await endPause(page, 1000);
+  await stuck.asked;
+  assert.equal(await problem(page).count(), 0);
+  await endPause(page, 30_000);
   await problem(page).filter({ hasText: 'couldn’t load. Check the internet connection' }).waitFor();
-  await page.waitForTimeout(6000);
+  stuck.release();
+  await page.waitForTimeout(1500);
   assert.equal(edge.visits, 1, 'an answer that comes too late reloads nothing');
-  edge.delay = {};
+  await problem(page).waitFor();
+  edge.stale = {};
   await page.getByRole('button', { name: 'Try again' }).click();
   await welcome(page);
   assert.equal(edge.visits, 2);
