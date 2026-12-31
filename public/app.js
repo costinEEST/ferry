@@ -590,7 +590,7 @@ async function forget(entry) {
   return isRemoved;
 }
 /** Someone doesn't want it here any more. */
-async function clear(entry) {
+async function clearEntry(entry) {
   const isRemoved = await forget(entry);
   render();
   if (!isRemoved) sayNotRemoved(labelOf(entry.item, hideWords));
@@ -1878,7 +1878,7 @@ function render() {
         buttons = [main('Try again', () => tryAgain(entry)), plain('Cancel', () => cancel(entry))];
       }
       if (state === 'saved') {
-        const clear = plain('Clear', () => clear(entry));
+        const clear = plain('Clear', () => clearEntry(entry));
         if (entry.isUnread) {
           text.textContent = `${facts}. It has arrived, but can’t be read right now.`;
           text.classList.add('problem');
@@ -1959,7 +1959,7 @@ function textArrival(entry, entries, isNext) {
         ),
       plain('Copy', () => copyText(entry)),
       !isOnlyLink && plain('Save as .txt', () => handOver(textFile(entry.text))),
-      plain('Clear', () => clear(entry)),
+      plain('Clear', () => clearEntry(entry)),
     ),
   );
 }

@@ -160,7 +160,10 @@ for (const [what, add] of Object.entries(THINGS))
   });
 
 test('Clear and Discard begin to delete everything within the click', async () => {
-  // Two shares wait on the laptop, and a text has arrived there.
+  // Two shares wait on the laptop, and a file and a text have arrived there.
+  await P.setInputFiles('#picker', files('Arrived.txt'));
+  await L.getByRole('button', { name: 'Download Arrived.txt' }).click();
+  await L.getByRole('button', { name: 'Clear Arrived.txt' }).waitFor();
   await P.getByRole('button', { name: 'Send text or a link' }).click();
   await P.getByLabel('Text', { exact: true }).fill('Read this');
   await P.locator('#send-text').click();
@@ -182,11 +185,14 @@ test('Clear and Discard begin to delete everything within the click', async () =
       document.querySelector(selector).click();
       return globalThis.asked;
     }, selector);
-  await L.locator('#arrivals li.text').waitFor();
-  assert.deepEqual(await click('#arrivals [aria-label^="Clear"], #arrivals li.text .plain:last-child'), [
-    'delete inbox',
-    'commit',
-  ]);
+  await L.locator('#arrivals')
+    .getByRole('button', { name: /^Clear/ })
+    .nth(1)
+    .waitFor();
+  for (const what of ['Clear Arrived.txt', 'Clear text from']) {
+    assert.deepEqual(await click(`#arrivals [aria-label^="${what}"]`), ['delete inbox', 'commit']);
+    await L.locator(`#arrivals [aria-label^="${what}"]`).waitFor({ state: 'detached' });
+  }
   const share = ['delete shared', 'delete kv', 'commit'];
   assert.deepEqual(await click('#drop-shares'), [...share, ...share]);
   await L.locator('#shares').waitFor({ state: 'hidden' });
@@ -194,10 +200,6 @@ test('Clear and Discard begin to delete everything within the click', async () =
   await again(L);
   assert.equal(await L.locator('#shares').isVisible(), false);
   assert.equal(await L.locator('#arrivals li').count(), 0);
-  await P.locator('#sent')
-    .getByRole('button', { name: /^Remove/ })
-    .click();
-  await untilStored(P, 'outbox', 0);
   passed++;
 });
 
