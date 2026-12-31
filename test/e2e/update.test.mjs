@@ -13,8 +13,7 @@ const OLD = new URL('../fixtures/v1.6.1/', import.meta.url);
 const constants161 = readFileSync(new URL('constants.js', OLD), 'utf8');
 /** As in 1.6.0: without what 1.6.1's store.js needs. */
 const STALE = constants161.replace(/^export const REMOVE_\w+ = .*\n/gm, '');
-const SW = new URL('../../public/sw.js', import.meta.url);
-const TESTS = 13;
+const TESTS = 16;
 let server, edge, browsers;
 let passed = 0;
 before(async () => {
@@ -347,39 +346,26 @@ test('a repair that gets no answer ends, and can be started again', async () => 
   passed++;
 });
 
-test('an update that can not be stored changes nothing in the files of the version before it', async () => {
-  const { page, close } = await visitor('full');
+/** A browser with the current version, for tests of what its service worker keeps. */
+async function withKeptFiles(name) {
+  const { page, close } = await visitor(name);
   await page.goto(edge.base);
   await welcome(page);
   await page.evaluate(() => navigator.serviceWorker.ready);
+  /** Everything about each kept file, headers included. */
   const kept = () =>
     page.evaluate(async () => {
       const [name, ...more] = await caches.keys();
       const cache = await caches.open(name);
       const files = {};
       for (const request of await cache.keys()) {
-        const hash = await crypto.subtle.digest('SHA-256', await (await cache.match(request)).arrayBuffer());
-        files[new URL(request.url).pathname] = [...new Uint8Array(hash)].join();
+        const response = await cache.match(request);
+        const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', await response.clone().arrayBuffer()))];
+        files[new URL(request.url).pathname] = [response.status, hash.join(), ...[...response.headers].map(String)];
       }
       return { name, more, files };
     });
-  const before = await kept();
-  assert.deepEqual(before.more, []);
-  assert.ok(Object.keys(before.files).length > 20);
-
-  // The next version: another style.css, and a service worker that knows it. One of its files can't be stored.
-  const file = (path) => readFileSync(new URL(`../../public${path === '/' ? '/index.html' : path}`, import.meta.url));
-  const style = `${file('/style.css')}/* next */`;
-  const next = stamped((path) => (path === '/style.css' ? style : file(path)));
-  const failing = `const { put } = Cache.prototype;
-    Cache.prototype.put = async function (path, response) {
-      if (path !== '/app.js') return put.call(this, path, response);
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      throw new DOMException('Full', 'QuotaExceededError');
-    };
-    ${next}`;
-  const times = Number.POSITIVE_INFINITY;
-  edge.stale = { '/style.css': { body: style, times }, '/sw.js': { body: failing, times } };
+  /** Look for a new service worker, and give what becomes of it. */
   const update = () =>
     page.evaluate(async () => {
       const registration = await navigator.serviceWorker.getRegistration();
@@ -391,31 +377,123 @@ test('an update that can not be stored changes nothing in the files of the versi
       });
       return worker.state;
     });
-  assert.equal(await update(), 'redundant');
-  assert.deepEqual(await kept(), before, 'every byte is as it was');
-  edge.isDown = true;
-  await page.reload();
-  await page.locator('#status', { hasText: 'No internet' }).waitFor();
-  edge.isDown = false;
-  await page.reload();
-  await welcome(page);
+  const opensOffline = async () => {
+    edge.isDown = true;
+    await page.reload();
+    await page.locator('#status', { hasText: 'No internet' }).waitFor();
+    edge.isDown = false;
+    await page.reload();
+    await welcome(page);
+  };
+  const before = await kept();
+  assert.deepEqual(before.more, []);
+  assert.ok(Object.keys(before.files).length > 20);
+  assert.match(before.files['/'].join(), /content-security-policy,default-src 'none'/);
+  return { page, close, kept, update, opensOffline, before };
+}
+const times = Number.POSITIVE_INFINITY;
+const file = (path) => readFileSync(new URL(`../../public${path === '/' ? '/index.html' : path}`, import.meta.url));
+const current = file('/sw.js').toString();
+let workers = 0;
+/** The same service worker as a new one. With `fails` that file can't be stored, but the others can. */
+const another = (worker, fails) => `
+  const { put } = Cache.prototype;
+  Cache.prototype.put = async function (path, response) {
+    if (path !== '${fails}') return put.call(this, path, response);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    throw new DOMException('Full', 'QuotaExceededError');
+  };
+  ${worker}
+  // ${++workers}`;
+// Not the ones that the service worker loads itself: with a wrong type for those it wouldn't even begin.
+const scripts = ['/repair.js', '/app.js', '/hub.js', '/transfer.js', '/connection.js', '/disk.js', '/folders.js'];
+/** The right bytes, but a browser runs no script of this type. */
+const asText = () => Object.fromEntries(scripts.map((path) => [path, { body: file(path), type: 'text/plain', times }]));
 
-  // Only the service worker itself is new, so it has the same files. They stay in use, also when it can't be stored.
-  const same = (text) => `${text}\n// the same files`;
-  edge.stale = { '/sw.js': { body: same(failing.replace(next, readFileSync(SW, 'utf8'))), times } };
+test('an update that can not be stored changes nothing in the files of the version before it', async () => {
+  const { close, kept, update, opensOffline, before } = await withKeptFiles('full');
+  // The next version: another style.css, and a service worker that knows it.
+  const style = `${file('/style.css')}/* next */`;
+  const next = stamped((path) => (path === '/style.css' ? style : file(path)));
+  edge.stale = { '/style.css': { body: style, times }, '/sw.js': { body: another(next, '/app.js'), times } };
   assert.equal(await update(), 'redundant');
-  assert.deepEqual(await kept(), before);
-  edge.stale['/sw.js'].body = same(readFileSync(SW, 'utf8'));
-  assert.equal(await update(), 'activated');
-  assert.deepEqual(await kept(), before);
+  assert.deepEqual(await kept(), before, 'everything is as it was');
+  await opensOffline();
 
-  edge.stale = { '/style.css': { body: style, times }, '/sw.js': { body: next, times } };
+  edge.stale['/sw.js'].body = next;
   assert.equal(await update(), 'activated');
   const after = await kept();
   assert.deepEqual(after.more, []);
   assert.notEqual(after.name, before.name);
-  const changed = Object.keys(after.files).filter((path) => after.files[path] !== before.files[path]);
+  const changed = Object.keys(after.files).filter((path) => after.files[path][1] !== before.files[path][1]);
   assert.deepEqual(changed, ['/style.css']);
+  await close();
+  passed++;
+});
+
+test('a new service worker for the same files writes nothing where everything is right', async () => {
+  const { close, kept, update, opensOffline, before } = await withKeptFiles('same files');
+  // As in the review: the same bytes under a wrong type, and one file that can't be stored.
+  edge.stale = { ...asText(), '/sw.js': { body: another(current, '/style.css'), times } };
+  const state = await update();
+  assert.deepEqual(await kept(), before);
+  assert.equal(state, 'activated', 'it needs nothing from the network or the disk');
+  edge.stale = {};
+  await opensOffline();
+  assert.deepEqual(await kept(), before);
+  await close();
+  passed++;
+});
+
+test('a new set with a script of the wrong type is refused', async () => {
+  const { close, kept, update, opensOffline, before } = await withKeptFiles('wrong type');
+  const headers = `${file('/_headers')}# next`;
+  const next = stamped((path) => (path === '/_headers' ? headers : file(path)));
+  edge.stale = { ...asText(), '/sw.js': { body: another(next), times } };
+  assert.equal(await update(), 'redundant');
+  assert.deepEqual(await kept(), before);
+  // With the right types it is taken, although no file has changed: only the headers have.
+  edge.stale = { '/sw.js': { body: another(next), times } };
+  assert.equal(await update(), 'activated');
+  const after = await kept();
+  assert.notEqual(after.name, before.name);
+  assert.deepEqual(after.more, []);
+  edge.stale = {};
+  await opensOffline();
+  await close();
+  passed++;
+});
+
+test('a set with a missing and a damaged file is completed, and the rest is not touched', async () => {
+  const { page, close, kept, update, opensOffline, before } = await withKeptFiles('incomplete');
+  await page.evaluate(async () => {
+    const [name] = await caches.keys();
+    const cache = await caches.open(name);
+    await cache.delete('/utils.js');
+    const text = await (await cache.match('/app.js')).text();
+    await cache.put('/app.js', new Response(text, { headers: { 'Content-Type': 'text/plain' } }));
+    await cache.put('/icons/badge.png', new Response('damaged', { headers: { 'Content-Type': 'image/png' } }));
+  });
+  const damaged = await kept();
+  const right = (files) =>
+    Object.keys(before.files).filter((path) => String(files[path]) === String(before.files[path]));
+  const wrong = ['/utils.js', '/app.js', '/icons/badge.png'];
+  assert.equal(right(damaged.files).length, Object.keys(before.files).length - wrong.length);
+
+  edge.stale = { '/sw.js': { body: another(current, '/utils.js'), times } };
+  assert.equal(await update(), 'redundant');
+  const partly = await kept();
+  assert.equal(partly.name, before.name, 'it can be in use, so it is not deleted');
+  for (const path of right(damaged.files)) assert.deepEqual(partly.files[path], before.files[path]);
+
+  edge.stale = { '/sw.js': { body: another(current), times } };
+  assert.equal(await update(), 'activated');
+  const after = await kept();
+  assert.equal(after.name, before.name);
+  for (const path of Object.keys(before.files))
+    assert.deepEqual(after.files[path].slice(0, 2), before.files[path].slice(0, 2));
+  edge.stale = {};
+  await opensOffline();
   await close();
   passed++;
 });

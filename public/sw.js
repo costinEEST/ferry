@@ -4,9 +4,9 @@ import { deviceDb, openAccount, shareChoice } from './store.js';
 import { describeNews, joinShared, textToSend } from './text.js';
 import { toBase64Url } from './utils.js';
 
-/* `npm run stamp` writes the name and the fingerprints. The name comes from all fingerprints together, so each set of
-   files has a cache of its own, and an update that fails can't change the files of the version before it. */
-const CACHE = 'ferry-FxSa0t90n1z2g98n';
+/* `npm run stamp` writes the name and the fingerprints. The name comes from all fingerprints and the headers
+   in _headers together, so each set of files has a cache of its own. */
+const CACHE = 'ferry-YfaZYhuL2pHjLu0a';
 /** What the page needs offline, with the fingerprint of each file. */
 const SHELL = {
   '/': 'NL84mNO58dCMtqfTR7hLOibTacHVjhOEaD2UJs-kZJ8',
@@ -35,29 +35,45 @@ const SHELL = {
   '/icons/badge.png': '7Cy83AuTfbIac_UoxRWvd3N-y3DJBFU2KxQqXw4KLIc',
 };
 
+/** A browser runs no script that comes as plain text, so the right bytes alone are not enough. */
+const TYPES = {
+  js: /^(text|application)\/(x-)?javascript\b/,
+  css: /^text\/css\b/,
+  webmanifest: /^application\/(manifest\+)?json\b/,
+  woff2: /^(font|application)\//,
+  png: /^image\/png\b/,
+};
+async function isRight(path, response) {
+  if (!response?.ok || response.redirected) return false;
+  const type = path === '/' ? /^text\/html\b/ : TYPES[path.split('.').at(-1)];
+  if (!type.test(response.headers.get('Content-Type') ?? '')) return false;
+  return toBase64Url(await crypto.subtle.digest('SHA-256', await response.clone().arrayBuffer())) === SHELL[path];
+}
 /** Just after an update the network can still give out an old file. Then this fails before anything is kept, the
     service worker before this one stays, and the browser tries again later. So the kept files always fit together. */
 async function rightFile(path) {
   const response = await fetch(path, { cache: 'reload' });
-  const hash = await crypto.subtle.digest('SHA-256', await response.clone().arrayBuffer());
-  if (!response.ok || toBase64Url(hash) !== SHELL[path]) throw new Error(`Not the right ${path} yet`);
+  if (!(await isRight(path, response))) throw new Error(`Not the right ${path} yet`);
   return [path, response];
 }
+/** If only this script is new, the service worker before it uses the same cache. What is right in there is never
+    written again. What is missing or wrong can only become right. */
+async function keepAll() {
+  const wasThere = await caches.has(CACHE);
+  const missing = [];
+  for (const path of Object.keys(SHELL))
+    if (!wasThere || !(await isRight(path, await caches.match(path, { cacheName: CACHE })))) missing.push(path);
+  const files = await Promise.all(missing.map(rightFile));
+  if (!files.length) return;
+  const cache = await caches.open(CACHE);
+  const results = await Promise.allSettled(files.map(([path, response]) => cache.put(path, response)));
+  const failed = results.find((result) => result.status === 'rejected');
+  if (!failed) return;
+  if (!wasThere) await caches.delete(CACHE);
+  throw failed.reason;
+}
 self.addEventListener('install', (event) => {
-  event.waitUntil(
-    (async () => {
-      const files = await Promise.all(Object.keys(SHELL).map(rightFile));
-      const wasThere = await caches.has(CACHE); // the same files, and maybe in use
-      const cache = await caches.open(CACHE);
-      const results = await Promise.allSettled(files.map(([path, response]) => cache.put(path, response)));
-      const failed = results.find((result) => result.status === 'rejected');
-      if (failed) {
-        if (!wasThere) await caches.delete(CACHE);
-        throw failed.reason;
-      }
-      await self.skipWaiting();
-    })(),
-  );
+  event.waitUntil(keepAll().then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', (event) => {
   event.waitUntil(

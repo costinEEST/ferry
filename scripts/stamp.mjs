@@ -8,9 +8,10 @@ const worker = new URL('../public/sw.js', import.meta.url);
 const hash = (data) => createHash('sha256').update(data).digest('base64url');
 const fromDisk = (path) => readFileSync(new URL(`../public${path === '/' ? '/index.html' : path}`, import.meta.url));
 
-/** public/sw.js with the fingerprints that the files have now, and a cache name that belongs to exactly these. */
+/** public/sw.js with the fingerprints that the files have now, and a cache name that belongs to exactly these.
+    The headers count too: the kept page carries them, also the one that says which scripts may run. */
 export function stamped(read = fromDisk) {
-  const lines = [];
+  const lines = [hash(read('/_headers'))];
   return readFileSync(worker, 'utf8')
     .replace(/^ {2}'(\/[^']*)': '[^']*',$/gm, (_, path) => {
       lines.push(`  '${path}': '${hash(read(path))}',`);

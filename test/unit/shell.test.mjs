@@ -48,7 +48,7 @@ test('a set of files with any change in it gets another cache', () => {
   const file = (path) => readFileSync(new URL(`../../public${path === '/' ? '/index.html' : path}`, import.meta.url));
   const now = nameOf(read('public/sw.js'));
   assert.equal(nameOf(stamped(file)), now);
-  for (const changed of ['/', '/style.css', '/icons/badge.png'])
+  for (const changed of ['/', '/style.css', '/icons/badge.png', '/_headers'])
     assert.notEqual(nameOf(stamped((path) => (path === changed ? 'other' : file(path)))), now);
 });
 

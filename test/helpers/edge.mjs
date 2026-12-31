@@ -12,7 +12,7 @@ export async function startEdge(server, oldFiles) {
   const { port } = new URL(server.base);
   const edge = {
     isOld: false, // the whole site is the older version
-    stale: {}, // path -> { body, times, etag }: old files next to the current ones
+    stale: {}, // path -> { body, times, etag, type }: old files next to the current ones
     delay: {}, // path -> ms
     isDown: false,
     visits: 0,
@@ -31,7 +31,7 @@ export async function startEdge(server, oldFiles) {
       const body = isStale ? stale.body : readFileSync(file);
       const etag = (isStale && stale.etag) || etagOf(body);
       const isSame = q.headers['if-none-match'] === etag && !(isStale && stale.etag); // under a wrong ETag it is sent
-      const type = TYPES[name.split('.').at(-1)];
+      const type = (isStale && stale.type) || TYPES[name.split('.').at(-1)];
       // As these versions were served.
       r.writeHead(isSame ? 304 : 200, { etag, 'content-type': type, 'cache-control': 'max-age=0, must-revalidate' });
       return r.end(isSame ? undefined : body);
