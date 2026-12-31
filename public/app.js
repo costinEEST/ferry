@@ -190,6 +190,8 @@ function endSession(reason = CLOSE.accountChanged) {
     notes,
     connectionNodes,
     answeredAt,
+    blocked,
+    helpNodes,
   ])
     map.clear();
   for (const id of [
@@ -1516,13 +1518,13 @@ function record(peer, facts, stage, since) {
   if (ended || !hub.device(peer)) return;
   notes.delete(peer);
   if (stage === 'blocked') blocked.set(peer, { seen: facts?.seen, since });
-  else if (!stage && !facts.isCancelled) blocked.delete(peer);
+  else if (!stage && !facts?.isCancelled) blocked.delete(peer);
   known.set(peer, { ...known.get(peer), isTest: false, isCancelled: false, ...facts, stage, at: Date.now() });
   renderConnections();
 }
 function recordProblem({ peer, since }, { code, stage, seen }) {
   if (code === 'cancelled') record(peer, { isCancelled: true });
-  else record(peer, seen && { seen }, stage, since);
+  else record(peer, seen && { seen }, stage ?? 'unknown', since); // or it would count as having worked
 }
 /** While something moves: what the browser says about the connection. Each `run` has to end with stopped(run). */
 function looked(run, facts, seen) {
@@ -1577,7 +1579,7 @@ async function runTest(peer) {
       notes.set(peer, 'busy');
       toast(`${name} has just done a test. Wait a few seconds, then try again.`);
     } else if (error.code !== 'cancelled') {
-      record(peer, { ...(error.seen && { seen: error.seen }), isTest: true }, error.stage, since);
+      record(peer, { ...(error.seen && { seen: error.seen }), isTest: true }, error.stage ?? 'unknown', since);
       if (!ended) toast(`The test with ${name} failed. ${problemText(error.stage, error.seen)[1]}`);
     }
   }
@@ -1597,7 +1599,7 @@ async function onTest({ detail: request }) {
   try {
     record(peer, { ...(await answerTest({ hub, request, signal: controller.signal })), isTest: true });
   } catch (error) {
-    if (error.code !== 'cancelled') record(peer, { seen: error.seen, isTest: true }, error.stage, since);
+    if (error.code !== 'cancelled') record(peer, { seen: error.seen, isTest: true }, error.stage ?? 'unknown', since);
   }
   answering.controller = null;
   if (!ended) answeredAt.set(peer, Date.now());
@@ -1623,6 +1625,7 @@ function renderConnections() {
       known.delete(id);
       notes.delete(id);
       blocked.delete(id);
+      for (const side of ['send', 'receive']) helpNodes.delete(`${side}:${id}`);
     }
   for (const device of others) {
     if (!connectionNodes.has(device.id)) connectionNodes.set(device.id, connectionRow(device.id));

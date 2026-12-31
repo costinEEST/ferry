@@ -121,13 +121,14 @@ h1 {
     flex-wrap: wrap;
     justify-content: space-between;
     row-gap: 0;
+    padding-block: calc(0.5rem + env(safe-area-inset-top)) 0.5rem;
   }
   .state {
     order: 1;
     flex-basis: 100%;
   }
   .state:has(#status:not(:empty)) {
-    margin-top: 0.4rem;
+    margin-top: 0.15rem;
   }
 }
 header .plain {

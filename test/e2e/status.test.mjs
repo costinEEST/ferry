@@ -6,7 +6,7 @@ import { after, before, test } from 'node:test';
 import { PHONE, pairingCode, ready, signIn, startBrowsers } from '../helpers/browser.mjs';
 import { connect, OWNER, startServer } from '../helpers/server.mjs';
 
-const TESTS = 6;
+const TESTS = 7;
 let server;
 let browsers;
 let laptop;
@@ -240,7 +240,15 @@ test('the header stays small and whole on narrow screens, with long names and la
 });
 
 test('the lamp and the words in the header agree, are said once, and leave no gap when there are none', async () => {
-  await P.locator('#status', { hasText: /online$/ }).waitFor();
+  await P.locator('#status', { hasText: /^Mac online$/ }).waitFor();
+  for (const width of [360, 375, 390, 412, 430]) {
+    await P.setViewportSize({ width, height: 844 });
+    const [header, button] = [await P.locator('header').boundingBox(), await P.locator('#open-devices').boundingBox()];
+    assert.ok(header.height <= 90, `${width}: one line of status takes little room, not ${header.height}`);
+    assert.equal(button.height, 44, 'still easy to touch');
+    assert.ok(button.y >= 5, 'and all of its focus ring shows');
+  }
+  await P.setViewportSize(PHONE.viewport);
   const lamp = () => P.locator('#lamp').getAttribute('class');
   assert.equal(await lamp(), 'lamp on');
   assert.equal(await P.locator('#lamp').getAttribute('aria-hidden'), 'true');
@@ -277,7 +285,7 @@ test('the lamp and the words in the header agree, are said once, and leave no ga
     status.textContent = words;
     return { seen, isLampThere };
   });
-  assert.ok(empty.seen[0] - empty.seen[1] <= 26, `only the space around the button: ${empty.seen}`);
+  assert.equal(empty.seen[0] - empty.seen[1], 16, 'only the same space above and below the button');
   assert.equal(empty.isLampThere, false);
   passed++;
 });
@@ -370,6 +378,39 @@ test('after a failed connection the help is at the file, asks only when pressed,
   await P.getByText('Connection details').click();
   // The addresses are really still hidden here: the stand-in only says that the microphone is allowed.
   await P.locator('#local-access').waitFor();
+  passed++;
+});
+
+test('an error that nobody expected ends the transfer, and is not said to have worked', async () => {
+  /** Each side needs one of these before anything else, where no other code expects an error. */
+  const breakIt = (page, what) =>
+    page.evaluate((what) => {
+      globalThis.working = globalThis[what];
+      globalThis[what] = class {
+        constructor() {
+          throw new TypeError('Something else');
+        }
+      };
+    }, what);
+  const failed = (page) => page.locator('#connections dd', { hasText: /^The transfer at .+ failed$/ }).waitFor();
+  const unknown = (page) => page.locator('#connections .problem', { hasText: 'for an unknown reason' }).waitFor();
+  await offer('Unexpected.txt');
+  await breakIt(P, 'Worker');
+  await P.getByRole('button', { name: 'Download Unexpected.txt' }).click();
+  const again = P.getByRole('button', { name: 'Try again Unexpected.txt' });
+  await again.waitFor();
+  await Promise.all([failed(P), unknown(P)]);
+
+  await P.evaluate(() => {
+    globalThis.Worker = globalThis.working;
+  });
+  await breakIt(L, 'RTCPeerConnection');
+  await again.click();
+  await Promise.all([failed(L), unknown(L)]);
+  await L.locator('#sent .crossing').waitFor({ state: 'detached' });
+  await L.reload();
+  await ready(L);
+  await arrival('Unexpected.txt').locator('.verified').waitFor({ timeout: 60_000 });
   passed++;
 });
 
