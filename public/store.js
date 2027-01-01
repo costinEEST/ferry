@@ -85,6 +85,17 @@ export const dropNote = (db, id) => db.remove('kv', REMOVAL + id);
 export const notedRemovals = async (db) =>
   (await db.keys('kv', IDBKeyRange.bound(REMOVAL, `${REMOVAL}\uffff`))).map((key) => key.slice(REMOVAL.length));
 
+/** A delivery can reach a tab that hasn't heard about a removal yet. Never recreate the record. */
+export const updateDelivery = (db, item) =>
+  db.transact('outbox', 'readwrite', (tx) => {
+    const files = tx.objectStore('outbox');
+    const found = files.getKey(item.id);
+    found.onsuccess = () => {
+      if (found.result !== undefined) files.put(item);
+    };
+    return found;
+  });
+
 const byId = { keyPath: 'id' };
 export const deviceDb = database(DEVICE_DB, { kv: undefined, shared: byId });
 
@@ -146,6 +157,21 @@ export const removeShare = (id) =>
     const request = kv.delete(ownerKey(id));
     files.transaction.commit?.();
     return request;
+  });
+
+/** A share that was free when we last saw it may have been claimed since. Check both kinds of ownership
+    in the same transaction as the deletion, so claimShares cannot come between them. */
+export const removeShareIfOwnedOrFree = (id, accountId) =>
+  withShares('readwrite', (files, kv) => {
+    const file = files.get(id);
+    const owner = kv.get(ownerKey(id));
+    owner.onsuccess = () => {
+      const current = file.result?.account ?? owner.result ?? null;
+      if (current !== null && current !== accountId) return;
+      files.delete(id);
+      kv.delete(ownerKey(id));
+    };
+    return owner;
   });
 
 const accounts = new Map();

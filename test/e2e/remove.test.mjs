@@ -7,7 +7,7 @@ import { ACCOUNT_CHANNEL } from '../../public/constants.js';
 import { PHONE, pairingCode, ready, signIn, startBrowsers } from '../helpers/browser.mjs';
 import { startServer } from '../helpers/server.mjs';
 
-const TESTS = 20; // all have to pass, or the browsers are kept for a look
+const TESTS = 23; // all have to pass, or the browsers are kept for a look
 let server;
 let browsers;
 let L;
@@ -569,5 +569,142 @@ test('after an ordinary removal no note is left', async () => {
   await L.getByRole('button', { name: 'Remove Usual.txt' }).click();
   await untilStored(L, 'outbox', 0);
   await untilNoNotes();
+  passed++;
+});
+
+test('a failed removal lookup is retried and persistent failures stop sharing until reload', async () => {
+  await L.setInputFiles('#picker', files('Hidden.txt', 'Visible.txt'));
+  await untilStored(L, 'outbox', 2);
+  await L.evaluate(async () => {
+    const { db, noteRemoval } = await ferry();
+    const hidden = (await db.all('outbox')).find((item) => item.name === 'Hidden.txt');
+    await noteRemoval(db, hidden.id);
+    sessionStorage.failReads = '3';
+  });
+  await L.addInitScript(() => {
+    const { getAllKeys } = IDBObjectStore.prototype;
+    IDBObjectStore.prototype.getAllKeys = function (range, ...rest) {
+      if (range?.lower === 'removed:' && Number(sessionStorage.failReads) > 0) {
+        sessionStorage.failReads = String(Number(sessionStorage.failReads) - 1);
+        throw new DOMException('Unavailable', 'UnknownError');
+      }
+      return getAllKeys.call(this, range, ...rest);
+    };
+  });
+  await L.reload();
+  await L.locator('#stopped-title', {
+    hasText: 'check for removed files',
+  }).waitFor();
+  assert.deepEqual(await names(), []);
+  assert.equal((await notes()).length, 1);
+  await L.evaluate(() => {
+    sessionStorage.failReads = '1';
+  });
+  await L.locator('#resume').click();
+  await ready(L);
+  await both();
+  assert.deepEqual(await names(), ['Visible.txt']);
+  await P.getByRole('button', { name: 'Download Visible.txt' }).waitFor();
+  await P.getByRole('button', { name: 'Download Hidden.txt' }).waitFor({
+    state: 'detached',
+  });
+  await untilNoNotes();
+  passed++;
+});
+
+test('a claim queued during recovery cannot lose the share after it succeeds', async () => {
+  await L.evaluate(async () => {
+    const { db, deviceDb, noteRemoval } = await ferry();
+    await deviceDb.put('shared', {
+      id: 'race',
+      account: null,
+      at: Date.now(),
+      name: 'Race.txt',
+      file: new File(['x'], 'Race.txt'),
+    });
+    await noteRemoval(db, 'race');
+    sessionStorage.queueClaim = 'yes';
+  });
+  await L.addInitScript(() => {
+    if (!sessionStorage.queueClaim) return;
+    delete sessionStorage.queueClaim;
+    // Queue another account's claim immediately after recovery starts reading the share.
+    // With separate read and delete transactions the claim wins, then loses the file.
+    const proto = IDBObjectStore.prototype;
+    const remove = proto.delete;
+    let recovering = false;
+    proto.delete = function (id) {
+      if (this.name === 'outbox' && id === 'race')
+        this.transaction.addEventListener(
+          'complete',
+          () => {
+            recovering = true;
+          },
+          true,
+        );
+      return remove.call(this, id);
+    };
+    for (const method of ['get', 'getAll']) {
+      const read = proto[method];
+      proto[method] = function (...args) {
+        const request = read.apply(this, args);
+        if (recovering && this.name === 'shared') {
+          recovering = false;
+          const tx = this.transaction.db.transaction(['shared', 'kv'], 'readwrite');
+          const file = tx.objectStore('shared').get('race');
+          file.onsuccess = () => {
+            if (file.result) tx.objectStore('kv').put(999, 'share-owner:race');
+          };
+          tx.oncomplete = () => {
+            globalThis.claimed = !!file.result;
+          };
+        }
+        return request;
+      };
+    }
+  });
+  await again(L);
+  await L.waitForFunction(() => globalThis.claimed !== undefined);
+  await untilNoNotes();
+  const { claimed, owner } = await L.evaluate(async () => ({
+    claimed: globalThis.claimed,
+    owner: (await (await ferry()).waitingShares()).find((share) => share.id === 'race')?.account,
+  }));
+  assert.equal(owner, claimed ? 999 : undefined);
+  passed++;
+});
+
+test('a tab opening behind a pending write cannot revive a file removed in the first tab', async () => {
+  await L.setInputFiles('#picker', files('Two.txt'));
+  await untilStored(L, 'outbox', 1);
+  await hold('outbox');
+  await L.evaluate(async () => {
+    const { db } = await ferry();
+    const [item] = await db.all('outbox');
+    db.put('outbox', item).catch(() => {});
+  });
+  await isAsked('put outbox Two.txt');
+  const second = await L.context().newPage();
+  try {
+    await second.addInitScript(() => {
+      const { getAll } = IDBObjectStore.prototype;
+      IDBObjectStore.prototype.getAll = function (...args) {
+        if (this.name === 'outbox') globalThis.readStarted = true;
+        return getAll.apply(this, args);
+      };
+    });
+    await second.goto(server.base, { waitUntil: 'domcontentloaded' });
+    await second.waitForFunction(() => globalThis.readStarted);
+    await L.getByRole('button', { name: 'Remove Two.txt' }).click();
+    assert.equal((await notes()).length, 1);
+    await release();
+    await ready(second);
+    await untilStored(second, 'outbox', 0);
+    assert.equal(await sent(second).count(), 0);
+    await P.locator('#arrivals li').waitFor({ state: 'detached' });
+  } finally {
+    await release();
+    await second.close();
+  }
   passed++;
 });

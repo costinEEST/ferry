@@ -69,7 +69,9 @@ import {
   openFolder,
   removeFile,
   removeShare,
+  removeShareIfOwnedOrFree,
   unclaimedLegacy,
+  updateDelivery,
   waitingShares,
 } from './store.js';
 import { countThings, isText, labelOf, linksIn, newsOf, previewOf, textFile, textToSend } from './text.js';
@@ -303,7 +305,8 @@ async function start() {
   }
   defaults = await describeDevice();
   hideWords = !!(await db.get('kv', 'hideWords'));
-  await loadSaved();
+  watchRemovals();
+  if (!(await loadSaved())) return;
   if (ended) return;
 
   hub = new HubLink(account.id, deviceId, () => defaults);
@@ -438,6 +441,7 @@ function onStopped(code) {
       'Reload',
     ],
     signingOut: ['Signing out…', 'This takes a moment.', 'Reload'],
+    removals: ['Ferry couldn’t check for removed files', 'Reload to try again before sharing any files.', 'Reload'],
   }[code];
   for (const controller of running.values()) controller.abort();
   stopPreparing();
@@ -477,19 +481,54 @@ async function startAgain() {
 $('reset').onclick = $('replace').onclick = startAgain;
 
 /* ---------- saved state ---------- */
+// Listen before reading storage. Another tab can remove a file and clear its note while this page
+// is still opening an old copy of the outbox. Only pages of the same account share this channel.
+let removalChannel;
+function watchRemovals() {
+  removalChannel = new BroadcastChannel(`ferry-removals:${account.id}`);
+  removalChannel.onmessage = ({ data: id }) => {
+    if (ended) return;
+    dropped.add(id);
+    const item = outbox.find((entry) => entry.id === id);
+    if (item) {
+      removed.add(item);
+      outbox = outbox.filter((entry) => entry !== item);
+      if (hub?.online) shareOutbox();
+    }
+    shares = shares.filter((share) => share.id !== id);
+    render();
+  };
+}
+
 async function loadSaved() {
-  const removals = await notedRemovals(db).catch(() => []);
+  const saved = await db.all('outbox');
+  let removals;
+  for (const pause of [0, 200, 1000]) {
+    if (pause) await wait(pause);
+    if (ended) return false;
+    try {
+      removals = await notedRemovals(db);
+      break;
+    } catch (error) {
+      console.info('Could not read removals:', error);
+    }
+  }
+  if (!removals) {
+    if (!ended) onStopped('removals');
+    return false;
+  }
   for (const id of removals) dropped.add(id);
-  for (const item of await db.all('outbox')) {
+  for (const item of saved) {
     if (dropped.has(item.id)) {
-      if (item.share) dropShare(item.share);
+      if (item.share) dropShare(item.share, true);
       continue;
     }
     const state = item.storeAs && isFresh(item) ? await openArchive(item) : 'open';
+    if (dropped.has(item.id)) continue;
     if (isFresh(item) && state !== 'gone') outbox.push(item);
     else db.remove('outbox', item.id);
     // The page closed after it was stored, but before the share it was made from was deleted.
-    if (item.share) dropShare(item.share);
+    if (item.share) dropShare(item.share, true);
   }
   outbox.sort(inOutboxOrder); // newest first, as before the page closed
   for (const { partAs, ...entry } of await db.all('inbox')) {
@@ -507,6 +546,7 @@ async function loadSaved() {
     .then(clearLeftovers)
     .catch((error) => console.info('Nothing was cleared:', error)); // the records can't be read now
   if (hasUnread()) tryLater();
+  return true;
 }
 
 /* An archive that can't be opened may be gone, or something is only in the way for a moment. Only when it is gone may
@@ -613,6 +653,7 @@ async function surely(remove) {
 async function surelyNoted(id, remove) {
   const own = db;
   const noting = noteRemoval(own, id).catch((error) => console.info('Not noted:', error));
+  removalChannel.postMessage(id);
   const isRemoved = await surely(remove);
   await noting;
   if (isRemoved) await dropNote(own, id).catch((error) => console.info('Note not removed:', error));
@@ -621,11 +662,9 @@ async function surelyNoted(id, remove) {
 /** What was removed just before the page closed, and may still be there. */
 async function finishRemoval(id) {
   const own = db;
-  // Someone else can have sent a share meanwhile that belonged to nobody. Then it is theirs.
-  const mayGo = ({ account: owner }) => owner === null || owner === account.id;
   const isGone = await surely(async () => {
     await own.remove('outbox', id);
-    if ((await waitingShares()).some((share) => share.id === id && mayGo(share))) await removeShare(id);
+    await removeShareIfOwnedOrFree(id, account.id);
   });
   if (isGone) await dropNote(own, id).catch((error) => console.info('Note not removed:', error));
 }
@@ -834,17 +873,19 @@ async function loadShares() {
 /** What is being deleted, or is, also from before the page was opened. A list that was read just before that doesn't
     show it again. */
 const dropped = new Set();
-async function dropShare(id) {
+async function dropShare(id, checkOwner = false) {
   dropped.add(id);
   unstored = unstored.filter((share) => share.id !== id);
-  const isRemoved = await surelyNoted(id, () => removeShare(id));
+  const isRemoved = await surelyNoted(id, () =>
+    checkOwner ? removeShareIfOwnedOrFree(id, account.id) : removeShare(id),
+  );
   if (!isRemoved) dropped.delete(id);
   return isRemoved;
 }
 
 /** The user or time decided against it, so its archive goes too, unless it is on offer already. */
 async function discardShare(share) {
-  const isRemoved = await dropShare(share.id);
+  const isRemoved = await dropShare(share.id, share.account == null);
   if (ended || !share.storeAs || share.account !== account.id) return isRemoved;
   if (!outbox.some((item) => item.storeAs === share.storeAs)) await removeFile(folder, share.storeAs);
   return isRemoved;
@@ -1002,7 +1043,7 @@ function onGot({ detail: { from, item: id, same } }) {
   if (!item || item.got.includes(from)) return;
   item.got.push(from);
   if (same === true) item.checked = [...(item.checked ?? []), from];
-  if (!item.unsaved) saveItem(item).catch(() => {});
+  if (!item.unsaved) updateDelivery(db, withoutCopy(item)).catch(() => {});
   toast(`${nameOf(from) || 'Your device'} has ${isText(item) ? 'your text' : item.name}`);
   render();
 }
