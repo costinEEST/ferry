@@ -107,14 +107,16 @@ h1 {
 .state:has(#status:empty) .lamp {
   display: none;
 }
-/* Two lines at most. A screen reader still gets all of it. */
 #status {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+/* Several devices: two lines at most. A screen reader still gets all of it. */
+#status.list {
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
-  min-width: 0;
   overflow: hidden;
-  overflow-wrap: anywhere;
 }
 @media (max-width: 40rem) {
   /* Very large letters need the room more than the gaps do. With normal ones this is 1.25rem from 320 pixels on. */
@@ -141,9 +143,9 @@ h1 {
   .state:has(#status:not(:empty)) {
     margin-top: 0.15rem;
   }
-  /* Few letters fit in a line then, and the longest name of a device needs more lines. */
+  /* Few letters fit in a line then. */
   @container (max-width: 14rem) {
-    #status {
+    #status.list {
       -webkit-line-clamp: 5;
     }
   }

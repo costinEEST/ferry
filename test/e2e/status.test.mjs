@@ -231,7 +231,6 @@ test('the header stays small and whole on narrow screens, with long names and la
   await P.evaluate(() => {
     document.documentElement.style.fontSize = '200%';
   });
-  const isCut = () => P.locator('#status').evaluate((node) => node.scrollHeight > node.clientHeight + 1);
   for (const width of [320, 360, 375, 390, 412, 430]) {
     await P.setViewportSize({ width, height: 800 });
     isLow(await measure(width), `${width}, letters twice as large`, 5);
@@ -239,17 +238,53 @@ test('the header stays small and whole on narrow screens, with long names and la
       Number.parseFloat(getComputedStyle(node).fontSize),
     );
     assert.equal(size, 34, 'the button has the full size');
-    await P.evaluate(() => {
-      globalThis.words = document.querySelector('#status').textContent;
-      document.querySelector('#status').textContent = 'Extraordinarily-long-laptop-name-upstair online';
-    });
-    assert.equal(await isCut(), false, `${width}: the longest name there can be shows whole`);
-    if (width === 320) await shot(P, 'header-large-letters');
-    await P.evaluate(() => {
-      document.querySelector('#status').textContent = globalThis.words;
-    });
   }
+
+  // The name of a single device is never cut off, however wide its letters are.
+  let before;
+  const rename = async (name) => {
+    L.once('dialog', (dialog) => {
+      before ??= dialog.defaultValue();
+      dialog.accept(name);
+    });
+    await L.getByRole('button', { name: 'Devices', exact: true }).click();
+    await L.getByRole('button', { name: 'Rename this device' }).click();
+    await L.locator('#close-devices').click();
+    await P.waitForFunction((words) => document.querySelector('#status').textContent.includes(words), name);
+  };
+  const wide = ['W'.repeat(40), 'WWWWW WWWWW WWWWW WWWWW WWWWW WWWWW 1234'];
+  await P.setViewportSize({ width: 320, height: 800 });
+  await rename(wide[1]);
+  isLow(await measure(320), 'a wide name among others, letters twice as large', 5);
+  assert.equal(await P.locator('#status').getAttribute('class'), 'list');
   for (const { ws } of others) ws.close();
+  await P.locator('#status', { hasText: new RegExp(`^${wide[1]} online$`) }).waitFor();
+  assert.equal(await P.locator('#status').getAttribute('class'), '', 'one device is no list');
+  for (const name of wide) {
+    await rename(name);
+    for (const size of ['100%', '200%']) {
+      await P.evaluate((size) => {
+        document.documentElement.style.fontSize = size;
+      }, size);
+      for (const width of [320, 360, 375, 390, 412, 430, 1200]) {
+        await P.setViewportSize({ width, height: 800 });
+        const what = `${name.slice(0, 6)}, ${width}, ${size}`;
+        if (width < 1200) isLow(await measure(width), what, Number.POSITIVE_INFINITY);
+        else isInside(await measure(width), what);
+        // Where the words really are, whatever box they are in.
+        const isWhole = await P.evaluate(() => {
+          const range = document.createRange();
+          range.selectNodeContents(document.querySelector('#status'));
+          const box = document.querySelector('#status').getBoundingClientRect();
+          const all = range.getBoundingClientRect();
+          return all.bottom <= box.bottom + 1 && all.right <= box.right + 1;
+        });
+        assert.ok(isWhole, `${what}: shows whole`);
+        if (width === 320) await shot(P, `header-wide-name-${size.slice(0, 3)}`);
+      }
+    }
+  }
+  await rename(before);
   await P.setViewportSize(PHONE.viewport);
   await P.emulateMedia({ colorScheme: null });
   await P.reload();

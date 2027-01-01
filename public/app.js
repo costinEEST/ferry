@@ -111,8 +111,10 @@ const setText = (node, text) => {
   if (node.textContent !== text) node.textContent = text;
 };
 const isShown = (node) => node.isConnected && !node.closest('[hidden]');
-/** The line in the header. The lamp only repeats what the words say: 'on', 'wait' or nothing. */
-function setStatus(text, lamp = '') {
+/** The line in the header. The lamp only repeats what the words say: 'on', 'wait' or nothing. Only a list of several
+    devices may be cut off. */
+function setStatus(text, lamp = '', isList = false) {
+  $('status').classList.toggle('list', isList);
   setText($('status'), text); // a screen reader says it again whenever it is written
   $('lamp').className = `lamp ${lamp}`;
 }
@@ -1916,7 +1918,7 @@ function render() {
   const online = others.filter((d) => d.online);
   // "Online" only means that Ferry is open there. A direct connection is made for each transfer.
   if (!hub.online) setStatus('Reconnecting…', 'wait');
-  else if (online.length) setStatus(`${listNames(online.map((d) => d.name))} online`, 'on');
+  else if (online.length) setStatus(`${listNames(online.map((d) => d.name))} online`, 'on', online.length > 1);
   else setStatus(others.length ? 'No other device is open' : 'No other devices yet');
 
   /* targets */
