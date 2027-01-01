@@ -110,6 +110,7 @@ function h(tag, props = {}, ...children) {
 const setText = (node, text) => {
   if (node.textContent !== text) node.textContent = text;
 };
+const isShown = (node) => node.isConnected && !node.closest('[hidden]');
 /** The line in the header. The lamp only repeats what the words say: 'on', 'wait' or nothing. */
 function setStatus(text, lamp = '') {
   setText($('status'), text); // a screen reader says it again whenever it is written
@@ -1677,12 +1678,16 @@ function renderConnections() {
 let microphone = 'unknown'; // or 'granted', 'denied', 'prompt'
 let allowedAt = 0; // when it was allowed while this page was open
 const unreached = new WeakSet(); // arrivals that failed because of hidden addresses
+let permission = null; // the one answer we listen to
+/** Asks anew each time, as not every browser may keep an older answer up to date. The new one takes its place. */
 async function readMicrophone() {
   let state = 'unknown';
   try {
-    const permission = await navigator.permissions.query({ name: 'microphone' });
-    state = permission.state;
+    const answer = await navigator.permissions.query({ name: 'microphone' });
+    if (permission) permission.onchange = null;
+    permission = answer;
     permission.onchange = readMicrophone;
+    state = permission.state;
   } catch {
     // this browser doesn't tell
   }
@@ -1718,7 +1723,7 @@ const helpNodes = new Map(); // `send:${device}` or `receive:${device}` -> { box
 function helpNode(side, peer) {
   const key = `${side}:${peer}`;
   if (!helpNodes.has(key)) {
-    const node = { text: h('p'), action: null };
+    const node = { text: h('p', { tabIndex: -1 }), action: null };
     node.button = h('button', {
       type: 'button',
       class: 'button',
@@ -1735,6 +1740,8 @@ function helpNode(side, peer) {
   return helpNodes.get(key);
 }
 function renderHelp() {
+  const focused = document.activeElement;
+  const box = focused?.closest('.help');
   const failed = new Set();
   for (const entry of inbox.values()) if (entry.state === 'failed' && unreached.has(entry)) failed.add(entry.peer);
   const waits = (peer) => outbox.some((item) => targetsOf(item).includes(peer) && !item.got.includes(peer));
@@ -1767,12 +1774,16 @@ function renderHelp() {
   const boxes = senders.map(({ id }) => helpNode('send', id).box);
   if (boxes.length !== $('send-help').children.length || boxes.some((box) => box.parentNode !== $('send-help')))
     $('send-help').replaceChildren(...boxes);
+  // What had the focus can be gone now. Then the explanation gets it, or else what the help belonged to.
+  if (box && (!isShown(focused) || document.activeElement !== focused))
+    [focused, box.firstChild, box.closest('li'), $('send-title')]
+      .find((node) => node && isShown(node))
+      ?.focus({ preventScroll: true });
 
   const isStillHidden = [...known.values()].some(({ seen, at }) => seen?.here.hidden && at > allowedAt);
   const isAllowed = microphone === 'granted' && !isStillHidden;
   const isDenied = microphone === 'denied';
   const button = $('local-access');
-  const hadFocus = document.activeElement === button;
   $('local-why').hidden = isAllowed;
   $('local-state').hidden = !isAllowed && !isDenied;
   setText(
@@ -1784,7 +1795,8 @@ function renderHelp() {
         : '',
   );
   button.hidden = isAllowed || isDenied;
-  if (hadFocus && button.hidden) $('local-state').focus();
+  if (focused === button && button.hidden) $('local-state').focus();
+  if (focused === $('local-state') && focused.hidden) button.focus();
 }
 function connectionRow(id) {
   const [name, state, problem] = [
@@ -1882,6 +1894,19 @@ function crossing(key, from, to, have, size, text) {
   return h('div', { class: 'crossing' }, h('span', {}, from), route, h('span', {}, to), pace);
 }
 let fresh = new Map();
+/** Drawing a list again makes new rows. If the focus was in it, it goes to the same button, or else to the same row, or
+    else to the heading. Not to another button: a key that is held down would press that one too. */
+function rememberFocus(list, heading) {
+  const focused = document.activeElement;
+  if (!list.contains(focused)) return () => {};
+  const id = focused.closest('li')?.dataset.entry;
+  const nameIn = (node) => node.getAttribute('aria-label') ?? node.textContent;
+  return () => {
+    const row = [...list.children].find((li) => li.dataset.entry === id);
+    const same = [...(row?.querySelectorAll('button, a') ?? [])].find((node) => nameIn(node) === nameIn(focused));
+    [focused, same, row, heading].find((node) => node && isShown(node))?.focus({ preventScroll: true });
+  };
+}
 
 function render() {
   if (!hub || $('view-app').hidden) return;
@@ -1990,7 +2015,7 @@ function render() {
   $('download-all').onclick = () => {
     for (const entry of offered) download(entry);
   };
-  const inHelp = document.activeElement?.closest('#arrivals .help') && document.activeElement;
+  const putFocusBack = rememberFocus($('arrivals'), $('receive-title'));
   const helped = new Set();
   $('arrivals').replaceChildren(
     ...entries.map((entry, i) => {
@@ -2057,7 +2082,11 @@ function render() {
       }
       return h(
         'li',
-        { class: `${buttons.length > 1 ? 'two' : ''}${isNext ? ' together' : ''}` },
+        {
+          class: `${buttons.length > 1 ? 'two' : ''}${isNext ? ' together' : ''}`,
+          'data-entry': entry.id,
+          tabIndex: -1,
+        },
         h('p', { class: 'name' }, item.name),
         text,
         check,
@@ -2067,7 +2096,7 @@ function render() {
       );
     }),
   );
-  if (inHelp?.isConnected) inHelp.focus({ preventScroll: true });
+  putFocusBack();
 
   progressNodes.clear();
   for (const [k, v] of fresh) progressNodes.set(k, v);
@@ -2128,7 +2157,7 @@ function textArrival(entry, entries, isNext) {
   };
   return h(
     'li',
-    { class: `text${isNext ? ' together' : ''}`, 'data-entry': entry.id },
+    { class: `text${isNext ? ' together' : ''}`, 'data-entry': entry.id, tabIndex: -1 },
     h('p', { class: 'detail' }, `Text from ${from}${company}`),
     h(
       'p',

@@ -6,13 +6,13 @@ import { hasRightType, toBase64Url } from './utils.js';
 
 /* `npm run stamp` writes the name and the fingerprints. The name comes from all fingerprints and the headers
    in _headers together, so each set of files has a cache of its own. */
-const CACHE = 'ferry-OxIJu-yjhZiAxXPn';
+const CACHE = 'ferry-vima262MAzTsk7KT';
 /** What the page needs offline, with the fingerprint of each file. */
 const SHELL = {
-  '/': 'rXHEk1TX8g-IQKlVRgW8t-DDwfkFIQsv1QKfqzMM0mI',
-  '/style.css': 'GzDgCXq9ExZ87ttRTbj2z-Yb_UxFh4SJ0Ilgc4MHc_E',
+  '/': 'R1UyKvJ0-csjlgI0774fnaXAxvZt-P-fuyBoq6HV_20',
+  '/style.css': 'Y7J3xIBR9r4smAyZBkrv15adbgpNdGNjTdj70fegJtE',
   '/repair.js': 'Qf1r3xvjGdrTL_LETlp42t7SOn6R50B4alEqO0SweDw',
-  '/app.js': 'LOlahagShkiu7-UzNyO2kJjMvBBvtn8NIQu7yqC6vzc',
+  '/app.js': 'dNfGTbeUz5OqItBRt5WGHLUJkCtluY1EqisyUsDJMtE',
   '/constants.js': 'QmJ4d0LyyuKHvlt7oRc_p8pzj_l5eDzz9AVAv74GT34',
   '/crypto.js': 'dVrEevJQ0aFg_m-JR2sf-GQ5ajXdirpxC7BIUlR6K0g',
   '/queue.js': 'D0UnD8s4vps0N7nWWFaK9TvcA7EycsJZ-hYuIkr2q-8',

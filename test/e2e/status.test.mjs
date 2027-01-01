@@ -22,9 +22,10 @@ const standIn = (context) =>
     if (location.protocol === 'about:') return;
     const mic = { asked: 0, stopped: 0, state: sessionStorage.mic ?? 'prompt', watching: [] };
     globalThis.mic = mic;
+    mic.listeners = () => mic.watching.filter(({ onchange }) => onchange).length;
     mic.set = (state) => {
       mic.state = sessionStorage.mic = state;
-      for (const permission of mic.watching.splice(0)) permission.onchange?.();
+      for (const permission of [...mic.watching]) permission.onchange?.();
     };
     navigator.permissions.query = async ({ name }) => {
       if (name !== 'microphone' || mic.state === 'unsupported') throw new TypeError('Not supported');
@@ -34,6 +35,7 @@ const standIn = (context) =>
     };
     navigator.mediaDevices.getUserMedia = async () => {
       mic.asked++;
+      if (mic.willBe) mic.set(mic.willBe); // a browser changes its answer at the same time
       if (mic.refuses) throw new DOMException('No', mic.refuses);
       mic.set('granted');
       return { getTracks: () => [{ stop: () => mic.stopped++ }] };
@@ -202,12 +204,13 @@ test('the header stays small and whole on narrow screens, with long names and la
     const apart = (a, b) => a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top;
     assert.ok(apart(title, status) && apart(status, button) && apart(title, button), `${what}: nothing overlaps`);
   };
-  const isLow = (seen, what) => {
+  const isLow = (seen, what, lines = 2) => {
     const { title, button, status, line } = seen;
     isInside(seen, what);
     assert.ok(title.top < button.bottom && button.top < title.bottom, `${what}: the name and the button share a row`);
     assert.ok(status.top >= Math.max(title.bottom, button.bottom), `${what}: the status is below them`);
-    assert.ok(status.height <= 2 * line + 1, `${what}: two lines at most`);
+    assert.ok(status.height <= lines * line + 1, `${what}: ${lines} lines at most`);
+    assert.ok(button.height >= 44, `${what}: easy to touch`);
   };
   for (const colorScheme of ['light', 'dark']) {
     await P.emulateMedia({ colorScheme });
@@ -225,12 +228,27 @@ test('the header stays small and whole on narrow screens, with long names and la
   const whole = await P.locator('#status').textContent();
   assert.match(whole, /Extraordinarily-long-laptop-name-upstair.*The other telephone with a very long nam.* online$/);
 
-  await P.setViewportSize({ width: 320, height: 800 });
   await P.evaluate(() => {
     document.documentElement.style.fontSize = '200%';
   });
-  isInside(await measure(320), 'letters twice as large');
-  await shot(P, 'header-large-letters');
+  const isCut = () => P.locator('#status').evaluate((node) => node.scrollHeight > node.clientHeight + 1);
+  for (const width of [320, 360, 375, 390, 412, 430]) {
+    await P.setViewportSize({ width, height: 800 });
+    isLow(await measure(width), `${width}, letters twice as large`, 5);
+    const size = await P.locator('#open-devices').evaluate((node) =>
+      Number.parseFloat(getComputedStyle(node).fontSize),
+    );
+    assert.equal(size, 34, 'the button has the full size');
+    await P.evaluate(() => {
+      globalThis.words = document.querySelector('#status').textContent;
+      document.querySelector('#status').textContent = 'Extraordinarily-long-laptop-name-upstair online';
+    });
+    assert.equal(await isCut(), false, `${width}: the longest name there can be shows whole`);
+    if (width === 320) await shot(P, 'header-large-letters');
+    await P.evaluate(() => {
+      document.querySelector('#status').textContent = globalThis.words;
+    });
+  }
   for (const { ws } of others) ws.close();
   await P.setViewportSize(PHONE.viewport);
   await P.emulateMedia({ colorScheme: null });
@@ -324,6 +342,52 @@ test('after a failed connection the help is at the file, asks only when pressed,
   await shot(P, 'help-phone');
   await shot(L, 'help-laptop');
 
+  // Refused with the keyboard. The browser says so and changes its answer at once, and the button goes.
+  const focus = () =>
+    P.evaluate(() => {
+      const node = document.activeElement;
+      return [node.tagName, node.closest('.help, #trouble, li')?.className.trim() ?? '', node.textContent.slice(0, 40)];
+    });
+  const told = ['P', 'help', 'This browser hides this device’s local a'];
+  await P.evaluate(() => Object.assign(globalThis.mic, { refuses: 'NotAllowedError', willBe: 'denied' }));
+  await allow.focus();
+  await P.keyboard.press('Enter');
+  await help.getByText('it is blocked for Ferry').waitFor();
+  assert.deepEqual(await focus(), told, 'the focus is at the explanation');
+  await offer('Drawn again.txt');
+  assert.deepEqual(await focus(), told, 'and stays there');
+  await P.keyboard.press('Tab');
+  assert.match((await focus())[2], /^Try again/, 'from there it goes on to the next file');
+  // The same when it is changed in the browser's settings, and nobody else's focus is taken.
+  await P.evaluate(() => Object.assign(globalThis.mic, { refuses: null, willBe: null }));
+  await P.evaluate(() => globalThis.mic.set('prompt'));
+  await allow.focus();
+  await P.evaluate(() => globalThis.mic.set('denied'));
+  await help.getByText('it is blocked for Ferry').waitFor();
+  assert.deepEqual(await focus(), told);
+  await P.evaluate(() => globalThis.mic.set('prompt'));
+  await allow.waitFor();
+  await P.locator('#open-devices').focus();
+  await P.evaluate(() => globalThis.mic.set('denied'));
+  await help.getByText('it is blocked for Ferry').waitFor();
+  assert.deepEqual((await focus())[2], 'Devices');
+  await P.evaluate(() => {
+    globalThis.mic.set('prompt');
+    globalThis.mic.asked = 0;
+  });
+  // The button under Connection details.
+  await P.getByText('Connection details').click();
+  await P.locator('#local-access').focus();
+  await P.evaluate(() => globalThis.mic.set('denied'));
+  await P.waitForFunction(() => document.activeElement.id === 'local-state');
+  await P.evaluate(() => globalThis.mic.set('prompt'));
+  await P.waitForFunction(() => document.activeElement.id === 'local-access');
+  await P.getByText('Connection details').click();
+  // Coming back to the page again and again leaves one listener.
+  for (let i = 0; i < 5; i++) await P.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await P.waitForTimeout(200);
+  assert.equal(await P.evaluate(() => globalThis.mic.listeners()), 1);
+
   // Whatever the browser says about the microphone.
   const set = (state) => P.evaluate((state) => globalThis.mic.set(state), state);
   await set('denied');
@@ -370,10 +434,24 @@ test('after a failed connection the help is at the file, asks only when pressed,
     await page.evaluate(() => {
       globalThis.isApart = false;
     });
+  // The laptop's turn to lose what has the focus: its help goes when the connection works.
+  await L.evaluate(() => {
+    const text = document.querySelector('#send-help .help p');
+    text.focus();
+    globalThis.hadFocus = document.activeElement === text;
+  });
+  assert.ok(await L.evaluate(() => globalThis.hadFocus));
   await P.keyboard.press('Enter');
-  for (const name of ['Hotspot.txt', 'Second.txt']) await arrival(name).locator('.verified').waitFor();
   await help.waitFor({ state: 'detached' });
+  assert.match((await focus()).join(), /^LI,.*,Second\.txt/, 'the row of the file, and not its Cancel button');
+  for (const name of ['Hotspot.txt', 'Second.txt']) await arrival(name).locator('.verified').waitFor();
+  assert.match((await focus()).join(), /^LI,.*,Second\.txt/, 'still, after all that was drawn meanwhile');
   await L.locator('#send-help > *').waitFor({ state: 'detached' });
+  assert.equal(await L.evaluate(() => document.activeElement.id), 'send-title');
+  await arrival('Second.txt').getByRole('button', { name: 'Clear' }).focus();
+  await P.keyboard.press('Enter');
+  await arrival('Second.txt').waitFor({ state: 'detached' });
+  assert.equal(await P.evaluate(() => document.activeElement.id), 'receive-title', 'a row that is gone');
   await L.locator('#connections dd', { hasText: /^Direct connection worked at \d/ }).waitFor();
   await P.getByText('Connection details').click();
   // The addresses are really still hidden here: the stand-in only says that the microphone is allowed.
