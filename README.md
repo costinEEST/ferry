@@ -218,6 +218,7 @@ sequenceDiagram
 8. **Notifications.** The Worker sends a standard Web Push message. The file name in it is encrypted with your pairing key, so the push service can't read it. For a text it only says "Text from Laptop", never what is in it.
 9. **Share menu.** Android gives the shared file to Ferry's service worker, which keeps it on the phone until the page has offered it. The file isn't uploaded.
 10. **Updates.** Just after a deploy, Cloudflare can give out some old files next to new ones, and such a mix may not start. So browsers don't cache Ferry's own files, and a small script that runs first gets all of them again when Ferry can't start: twice at most, then it says so. For offline use, the service worker keeps a complete set only if every file has the fingerprint that belongs to its version, and a type that the browser accepts. Each set has its own place, so an update that fails leaves the set before it as it was. A kept file that is right is never written again. A page that works is never reloaded by this.
+11. **Removing.** What you remove is noted before anything else. A large file takes a moment to store, and a removal has to wait for that. If you close the page meanwhile, the browser forgets the removal, so Ferry reads its note and finishes it the next time it opens.
 
 **Accounts are kept apart.** Everything Ferry stores in a browser belongs to one GitHub account: files, pairing keys and device ID are in a separate database and folder for each. If someone else signs in on the same browser, they start empty, and a page left open for the first account disconnects.
 
@@ -258,7 +259,7 @@ sequenceDiagram
 | "The connection ended early" | Someone cancelled it, or a device went to sleep or changed networks. Keep Ferry open and the screen on, then try again. A file continues where it stopped. |
 | "The connection was made, but then nothing came through" | The same. If it happens again, move closer to the Wi-Fi or use a hotspot. |
 | "What arrived was not identical to the original, twice" | Nothing was saved. Try again. If it happens again, add the file again on the other device, and check that no program is changing it. |
-| "This browser couldn't delete…" | It is no longer offered or shown, but its record is still in this browser. Ferry tried three times. If it is back after a reload, remove it again. |
+| "This browser couldn't delete…" | It is no longer offered or shown, but its record is still in this browser. Ferry tried three times, and tries again when you open it. If it is back after a reload, remove it again. |
 | "This browser couldn't delete its first copy of…" | A file from the share menu is on offer, but the copy that waited is still in this browser. Ferry deletes it when it opens again, or when you remove the file. |
 | "This browser couldn't store…" | Free some space on this device, then press **Try again**. Ferry starts no download that it can't keep a record of, so that it never fetches a file again and again. |
 | "Not verified. The other device has an older Ferry." | The file arrived, but the page on the other device is from before version 1.6. Reload it there. |

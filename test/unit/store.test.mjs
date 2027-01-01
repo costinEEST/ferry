@@ -8,6 +8,7 @@ import {
   openAccount,
   removeShare,
   unclaimedLegacy,
+  updateDelivery,
   waitingShares,
 } from '../../public/store.js';
 
@@ -25,6 +26,16 @@ test('each account has its own database and folder', async () => {
 
 test('an account without a numeric ID gets no storage', async () => {
   for (const bad of [undefined, null, '', '../1', 'costinEEST']) await assert.rejects(openAccount(bad));
+});
+
+test('a late delivery updates an existing offer but never recreates a removed one', async () => {
+  const { db } = await openAccount(42);
+  const item = { id: 'late', got: [] };
+  await db.put('outbox', item);
+  await updateDelivery(db, { ...item, got: ['phone'] });
+  assert.deepEqual((await db.get('outbox', item.id)).got, ['phone']);
+  await Promise.all([db.remove('outbox', item.id), updateDelivery(db, { ...item, got: ['phone', 'tablet'] })]);
+  assert.equal(await db.get('outbox', item.id), undefined);
 });
 
 test('data from version 1.0 is found, trimmed, and goes to one account only', async () => {
