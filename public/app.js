@@ -62,6 +62,9 @@ import {
   claimLegacy,
   claimShares,
   deviceDb,
+  dropNote,
+  notedRemovals,
+  noteRemoval,
   openAccount,
   openFolder,
   removeFile,
@@ -475,7 +478,13 @@ $('reset').onclick = $('replace').onclick = startAgain;
 
 /* ---------- saved state ---------- */
 async function loadSaved() {
+  const removals = await notedRemovals(db).catch(() => []);
+  for (const id of removals) dropped.add(id);
   for (const item of await db.all('outbox')) {
+    if (dropped.has(item.id)) {
+      if (item.share) dropShare(item.share);
+      continue;
+    }
     const state = item.storeAs && isFresh(item) ? await openArchive(item) : 'open';
     if (isFresh(item) && state !== 'gone') outbox.push(item);
     else db.remove('outbox', item.id);
@@ -494,7 +503,9 @@ async function loadSaved() {
     inbox.set(entry.id, entry);
     if (entry.state === 'saved' && isText(entry.item)) await readText(entry);
   }
-  clearLeftovers().catch((error) => console.info('Nothing was cleared:', error)); // the records can't be read now
+  Promise.all(removals.map(finishRemoval)) // first, as their archives can go then
+    .then(clearLeftovers)
+    .catch((error) => console.info('Nothing was cleared:', error)); // the records can't be read now
   if (hasUnread()) tryLater();
 }
 
@@ -596,6 +607,27 @@ async function surely(remove) {
     }
   }
   return false;
+}
+/** The same for what can have to wait behind a large file that is being stored. The note begins first, and goes when
+    the record is gone. Without the note it is as safe as it can be. */
+async function surelyNoted(id, remove) {
+  const own = db;
+  const noting = noteRemoval(own, id).catch((error) => console.info('Not noted:', error));
+  const isRemoved = await surely(remove);
+  await noting;
+  if (isRemoved) await dropNote(own, id).catch((error) => console.info('Note not removed:', error));
+  return isRemoved;
+}
+/** What was removed just before the page closed, and may still be there. */
+async function finishRemoval(id) {
+  const own = db;
+  // Someone else can have sent a share meanwhile that belonged to nobody. Then it is theirs.
+  const mayGo = ({ account: owner }) => owner === null || owner === account.id;
+  const isGone = await surely(async () => {
+    await own.remove('outbox', id);
+    if ((await waitingShares()).some((share) => share.id === id && mayGo(share))) await removeShare(id);
+  });
+  if (isGone) await dropNote(own, id).catch((error) => console.info('Note not removed:', error));
 }
 const sayNotRemoved = (name) =>
   toast(`This browser couldn't delete ${name} from its storage. If it is back after a reload, remove it again.`);
@@ -799,12 +831,13 @@ async function loadShares() {
   if (hasUnread()) tryLater();
 }
 
-/** What is being deleted, or is. A list that was read just before that doesn't show it again. */
+/** What is being deleted, or is, also from before the page was opened. A list that was read just before that doesn't
+    show it again. */
 const dropped = new Set();
 async function dropShare(id) {
   dropped.add(id);
   unstored = unstored.filter((share) => share.id !== id);
-  const isRemoved = await surely(() => removeShare(id));
+  const isRemoved = await surelyNoted(id, () => removeShare(id));
   if (!isRemoved) dropped.delete(id);
   return isRemoved;
 }
@@ -852,7 +885,9 @@ async function sendShares(list, to) {
 /** Shared while signed in: the user has just picked Ferry, so send it where they want their shares to go. */
 async function sendSharedNow() {
   if (!hub.online) await new Promise((resolve) => hub.addEventListener('ready', resolve, { once: true }));
-  const batch = (await allWaiting()).filter((s) => s.batch === sharing && s.account === account.id);
+  const batch = (await allWaiting()).filter(
+    (s) => s.batch === sharing && s.account === account.id && !dropped.has(s.id),
+  );
   if (ended) return;
   const { to, lost } = destinationOf(batch, (id) => hub.device(id));
   if (batch.length && to !== 'ask') await sendShares(batch, to === 'all' ? EVERYONE : to);
@@ -983,7 +1018,7 @@ const removed = new WeakSet(); // items that must not be stored any more, also n
 async function dropCopies(item) {
   removed.add(item);
   const results = await Promise.all([
-    surely(() => db.remove('outbox', item.id)),
+    surelyNoted(item.id, () => db.remove('outbox', item.id)),
     item.share ? dropShare(item.share) : true,
   ]);
   if (item.storeAs) await removeFile(folder, item.storeAs);

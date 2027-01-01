@@ -1,7 +1,7 @@
 // Values shared by the page, the service worker, the Worker and the tests. No imports and no side effects.
 
 /** The same as in package.json. */
-export const VERSION = '1.7.0';
+export const VERSION = '1.7.1';
 
 export const SECOND = 1000;
 export const MINUTE = 60 * SECOND;
