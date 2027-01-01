@@ -5,6 +5,7 @@ import {
   browserOf,
   delayText,
   leftText,
+  localHelp,
   problemText,
   readCandidate,
   readStats,
@@ -154,8 +155,9 @@ test('each problem has one next step that fits what was seen', () => {
     { any: false, hidden: false },
   ];
   assert.match(problemText('blocked', seen(plain, plain))[1], /Guest Wi-Fi/);
-  assert.match(problemText('blocked', seen(hidden, plain))[1], /Allow local connections/);
-  assert.match(problemText('blocked', seen(plain, hidden))[1], /Allow local connections/);
+  assert.match(problemText('blocked', seen(hidden, plain))[1], /“Allow local connections” on this device\.$/);
+  assert.match(problemText('blocked', seen(plain, hidden))[1], /“Allow local connections” on the other device\.$/);
+  assert.match(problemText('blocked', seen(hidden, hidden))[1], /“Allow local connections” on one of them\.$/);
   assert.match(problemText('blocked', seen(none, plain))[1], /no address to offer/);
   assert.match(problemText('blocked')[1], /same Wi-Fi/);
   for (const stage of 'server silent closed lost stalled reload busy full disk changed gone unread'.split(' '))
@@ -170,6 +172,40 @@ test('each problem has one next step that fits what was seen', () => {
     devices: [{ isOpen: true, protocol: 3, known }],
   });
   assert.doesNotMatch(text, /laptop|10\.0/, 'a reason from another device is never copied as it came');
+});
+
+test('help for hidden addresses names the device that has to act, and promises no more than is known', () => {
+  const [plain, hidden, none] = [
+    { any: true, hidden: false },
+    { any: true, hidden: true },
+    { any: false, hidden: false },
+  ];
+  const help = (here, there, more) =>
+    localHelp({ seen: { here, there }, permission: 'prompt', name: 'Phone', ...more });
+  assert.equal(help(plain, plain), null);
+  assert.equal(help(none, hidden), null, 'this device has a different problem');
+  assert.equal(localHelp({ name: 'Phone' }), null);
+  for (const permission of ['prompt', 'unknown']) {
+    const { text, action } = help(hidden, hidden, { permission });
+    assert.equal(action, 'allow');
+    assert.match(text, /hides this device’s local address.*turns the microphone off at once and records nothing/);
+  }
+  const there = help(plain, hidden);
+  assert.equal(there.action, null, 'nothing to press here');
+  assert.match(there.text, /Choose “Allow local connections” on Phone, then try again\./);
+  assert.match(help(plain, hidden, { isSender: true }).text, /then choose Try again on Phone\./);
+
+  const denied = help(hidden, plain, { permission: 'denied' });
+  assert.equal(denied.action, null, 'the browser would not ask');
+  assert.match(denied.text, /blocked for Ferry.*browser’s settings for this site/);
+  const granted = help(hidden, plain, { permission: 'granted' });
+  assert.equal(granted.action, 'allow');
+  assert.match(granted.text, /allowed for Ferry already, and that didn’t change it/);
+
+  const allowed = { permission: 'granted', isNewlyAllowed: true };
+  assert.equal(help(hidden, plain, allowed).action, 'again');
+  assert.equal(help(hidden, plain, allowed).text, 'Local connections are allowed now. Try again.');
+  assert.match(help(hidden, hidden, allowed).text, /If it still fails, choose .+ on Phone too\.$/);
 });
 
 test('browser and system are named by family', () => {
@@ -230,7 +266,7 @@ Transport: UDP
 Delay: 5 ms
 Speed: Not known
 Last result: failed, test, 2 min ago
-Problem: No direct connection could be made. Use the same Wi-Fi or hotspot, then choose “Allow local connections” on both devices.
+Problem: No direct connection could be made. Use the same Wi-Fi or hotspot on both, and choose “Allow local connections” on this device.
 STUN answered here: not seen
 Local address hidden here: yes
 Local address hidden there: not known

@@ -32,7 +32,7 @@ before(async () => {
   await phone.page.goto(`${server.base}/#pair=${code}`);
   await signIn(phone.page);
   await ready(phone.page);
-  await laptop.page.locator('#status', { hasText: 'connected' }).waitFor();
+  await laptop.page.locator('#status', { hasText: 'online' }).waitFor();
 });
 after(async () => {
   await browsers?.stop(passed < 17);
@@ -132,13 +132,13 @@ const gate = (page) =>
 const reload = async (page) => {
   await page.reload();
   await ready(page);
-  await page.locator('#status', { hasText: 'connected' }).waitFor();
+  await page.locator('#status', { hasText: 'online' }).waitFor();
 };
 
 test('a test shows how two devices are connected, on both, and touches nothing else', async () => {
   const { page } = laptop;
   await details(page);
-  await row(page, 'Android phone').getByText('No connection yet since this page was opened').waitFor();
+  await row(page, 'Android phone').getByText('Direct connection: not tried yet').waitFor();
   await button(page, 'Android phone').focus();
   await page.keyboard.press('Enter');
   await page.locator('#toast', { hasText: 'The connection with Android phone works' }).waitFor();
@@ -146,10 +146,10 @@ test('a test shows how two devices are connected, on both, and touches nothing e
   assert.equal(await fact(page, 'Android phone', 'Transport'), 'UDP');
   assert.match(await fact(page, 'Android phone', 'Delay'), /^(\d+|Under 1) ms$/);
   assert.equal(await fact(page, 'Android phone', 'Speed'), 'Not known');
-  assert.match(await fact(page, 'Android phone', 'Last result'), /^The test at .+ worked$/);
+  assert.match(await fact(page, 'Android phone', 'Last result'), /^Direct connection worked at \d/);
   assert.ok(await button(page, 'Android phone').evaluate((node) => node === document.activeElement), 'the focus stays');
   await details(phone.page);
-  await phone.page.locator('#connections dd', { hasText: /^The test at .+ worked$/ }).waitFor();
+  await phone.page.locator('#connections dd', { hasText: /^Direct connection worked at \d/ }).waitFor();
   assert.match(await phone.page.locator('#connections dd').first().textContent(), /^Direct/);
   for (const { page } of [laptop, phone]) assert.equal(await page.locator('#sent li, #arrivals li').count(), 0);
   await shot(page, 'connection-desktop');
@@ -168,7 +168,11 @@ test('tests have a pause between them, on the device that asks and on the one th
   await later(page);
   await button(page, 'Android phone').click();
   await row(page, 'Android phone').locator('.note', { hasText: 'has just done a test' }).waitFor();
-  assert.match(await fact(page, 'Android phone', 'Last result'), /worked$/, 'nothing was tested, so nothing failed');
+  assert.match(
+    await fact(page, 'Android phone', 'Last result'),
+    /^Direct connection worked/,
+    'nothing was tested, so nothing failed',
+  );
   passed++;
 });
 
@@ -221,7 +225,7 @@ test('while a file moves, both devices show the way and the speed, without drawi
   await laptop.page.locator('#sent .detail', { hasText: 'delivered to' }).waitFor({ timeout: 180_000 });
   for (const { page } of [laptop, phone]) {
     assert.equal(await page.locator('.way').count(), 0);
-    await page.locator('#connections dd', { hasText: /^The transfer at .+ worked$/ }).waitFor();
+    await page.locator('#connections dd', { hasText: /^Direct connection worked at \d/ }).waitFor();
     assert.match(await page.locator('#connections dd').nth(3).textContent(), /B\/s$/);
   }
   passed++;
@@ -333,7 +337,7 @@ test('the result of a transfer is right however it ended, and while another one 
   writeFileSync(empty, '');
   await L.setInputFiles('#picker', empty);
   await P.getByRole('button', { name: 'Download Nothing inside.txt' }).click();
-  for (const page of [L, P]) await shows(page, /^The transfer at .+ worked$/);
+  for (const page of [L, P]) await shows(page, /^Direct connection worked at \d/);
   for (const page of [L, P]) {
     const remove = page.locator('#sent').getByRole('button', { name: /^Remove/ });
     for (let n = await remove.count(); n > 0; n--) await remove.first().click();
@@ -787,7 +791,7 @@ test('a connection test that timed out before its request left does not reach th
 
   await later(L);
   await button(L, 'Android phone').click();
-  await L.locator('#connections dd', { hasText: /^The test at .+ worked$/ }).waitFor();
+  await L.locator('#connections dd', { hasText: /^Direct connection worked at \d/ }).waitFor();
   assert.equal(await P.evaluate(() => globalThis.connections), 1);
   await removeAll(L);
   passed++;
@@ -883,7 +887,7 @@ test('a blocked network, a device that does not answer, and one that closes each
   await row(laptop.page, 'Android phone')
     .locator('.problem', { hasText: 'No direct connection could be made' })
     .waitFor();
-  assert.match(await fact(laptop.page, 'Android phone', 'Last result'), /^The test at .+ failed$/);
+  assert.match(await fact(laptop.page, 'Android phone', 'Last result'), /^Direct connection failed at \d/);
   await shot(laptop.page, 'connection-blocked');
 
   await later(laptop.page);
@@ -907,7 +911,7 @@ test('signing out stops a test and forgets everything about the connections', as
   const { page } = laptop;
   await details(page);
   await button(page, 'Android phone').click();
-  await page.locator('#connections dd', { hasText: /worked$/ }).waitFor();
+  await page.locator('#connections dd', { hasText: /^Direct connection worked/ }).waitFor();
   await block(page);
   await later(page);
   await later(phone.page);

@@ -63,7 +63,7 @@ test('files cross between a laptop and a phone', async (t) => {
   await phone.page.goto(`${base}/#pair=${code}`);
   await phone.page.getByRole('heading', { name: 'From your other devices' }).waitFor();
   assert.ok(!phone.page.url().includes(code), 'code is removed from the address bar');
-  await laptop.page.locator('#status', { hasText: 'connected' }).waitFor();
+  await laptop.page.locator('#status', { hasText: 'online' }).waitFor();
   step('a wrong code is refused, the QR link pairs');
 
   /* ---- a third, silent device that only has a push subscription ---- */
@@ -249,7 +249,9 @@ test('files cross between a laptop and a phone', async (t) => {
   });
   await phone.page.getByRole('button', { name: 'Download dropped.txt' }).click();
   await phone.page.getByText("Couldn't reach the other device").waitFor({ timeout: 60_000 });
-  assert.ok(await phone.page.getByRole('button', { name: 'Allow local connections' }).isVisible());
+  // Since the notifications were allowed above, this browser really blocks the microphone, and hides the address.
+  await phone.page.locator('#arrivals .help', { hasText: 'it is blocked for Ferry' }).waitFor();
+  assert.equal(await phone.page.getByRole('button', { name: 'Allow local connections' }).count(), 0);
   await shot(phone.page, 'phone-blocked');
   await laptop.page.reload();
   await phone.page.reload();

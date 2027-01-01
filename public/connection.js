@@ -150,6 +150,42 @@ const PROBLEMS = {
   gone: ['The file was no longer offered.', 'Send it again.'],
   unread: ["The file couldn't be read right now.", 'It continues by itself.'],
 };
+/** Did a browser hide a local address behind a random name? */
+export const isHidden = (seen) => !!seen?.here.any && (seen.here.hidden || seen.there.hidden);
+/** How to get past hidden addresses, after no direct connection could be made: { text, action }, or null when that is
+    not what helps. One address that is not hidden is enough: the other device answers to it, and is found that way.
+    `permission` is what the browser says about the microphone. It doesn't tell whether addresses are hidden (Firefox and
+    Safari can hide them all the same), so what the last try showed counts more.
+    `action` is 'allow' for asking the browser, 'again' for another try, or null when there is nothing to do here. */
+export function localHelp({ seen, permission, isNewlyAllowed, isSender, name }) {
+  if (!isHidden(seen)) return null;
+  const again = isSender ? `choose Try again on ${name}` : 'try again';
+  if (!seen.here.hidden)
+    return {
+      text: `The browser on ${name} hides its local address, so this device can’t reach it. Choose “Allow local connections” on ${name}, then ${again}.`,
+      action: null,
+    };
+  if (isNewlyAllowed)
+    return {
+      text: `Local connections are allowed now. ${again[0].toUpperCase()}${again.slice(1)}.${seen.there.hidden ? ` If it still fails, choose “Allow local connections” on ${name} too.` : ''}`,
+      action: 'again',
+    };
+  const why = `This browser hides this device’s local address, so ${name} may not reach it.`;
+  if (permission === 'denied')
+    return {
+      text: `${why} Allowing the microphone can change that, but it is blocked for Ferry. Allow it in the browser’s settings for this site, then ${again}.`,
+      action: null,
+    };
+  if (permission === 'granted')
+    return {
+      text: `${why} The microphone is allowed for Ferry already, and that didn’t change it. You can allow it once more, or choose “Allow local connections” on ${name}.`,
+      action: 'allow',
+    };
+  return {
+    text: `${why} Browsers show it to pages that may use the microphone. Ferry turns the microphone off at once and records nothing.`,
+    action: 'allow',
+  };
+}
 /** What went wrong and what to try, by how far it came. It says what was seen, not why: most causes look the same from
     here. `seen` is what sightings() collected. */
 export function problemText(stage, seen) {
@@ -160,8 +196,11 @@ export function problemText(stage, seen) {
         what,
         'This device had no address to offer. Check its network connection, and any VPN or browser extension.',
       ];
-    if (seen?.here.hidden || seen?.there.hidden)
-      return [what, 'Use the same Wi-Fi or hotspot, then choose “Allow local connections” on both devices.'];
+    if (isHidden(seen)) {
+      const where =
+        seen.here.hidden && seen.there.hidden ? 'one of them' : seen.here.hidden ? 'this device' : 'the other device';
+      return [what, `Use the same Wi-Fi or hotspot on both, and choose “Allow local connections” on ${where}.`];
+    }
     return [what, 'Use the same Wi-Fi or hotspot on both. Guest Wi-Fi often keeps devices apart.'];
   }
   return PROBLEMS[stage] ?? ['It stopped for an unknown reason.', 'Try again.'];

@@ -70,7 +70,7 @@ after(async () => {
   await server?.stop();
 });
 
-const both = () => Promise.all([L, P].map((page) => page.locator('#status', { hasText: 'connected' }).waitFor()));
+const both = () => Promise.all([L, P].map((page) => page.locator('#status', { hasText: 'online' }).waitFor()));
 const records = (page, store) =>
   page.evaluate(async (store) => {
     const { db, deviceDb } = await ferry();

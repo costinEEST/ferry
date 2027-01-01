@@ -1,6 +1,8 @@
 import {
   browserOf,
   delayText,
+  isHidden,
+  localHelp,
   problemText,
   reportText,
   speedometer,
@@ -105,6 +107,17 @@ function h(tag, props = {}, ...children) {
   el.append(...children.filter((c) => c != null && c !== false));
   return el;
 }
+const setText = (node, text) => {
+  if (node.textContent !== text) node.textContent = text;
+};
+const isShown = (node) => node.isConnected && !node.closest('[hidden]');
+/** The line in the header. The lamp only repeats what the words say: 'on', 'wait' or nothing. Only a list of several
+    devices may be cut off. */
+function setStatus(text, lamp = '', isList = false) {
+  $('status').classList.toggle('list', isList);
+  setText($('status'), text); // a screen reader says it again whenever it is written
+  $('lamp').className = `lamp ${lamp}`;
+}
 let toastTimer;
 function toast(message) {
   if (ended) return;
@@ -180,12 +193,15 @@ function endSession(reason = CLOSE.accountChanged) {
     notes,
     connectionNodes,
     answeredAt,
+    blocked,
+    helpNodes,
   ])
     map.clear();
   for (const id of [
     'connections',
     'own-connection',
     'preparing',
+    'send-help',
     'sent',
     'arrivals',
     'target-list',
@@ -258,13 +274,13 @@ async function start() {
   try {
     response = await fetch('/api/me');
   } catch {
-    $('status').textContent = 'No internet. Ferry needs it to find your devices.';
+    setStatus('No internet. Ferry needs it to find your devices.', 'wait');
     addEventListener('online', () => location.reload(), { once: true });
     return;
   }
   if (response.status === 401) return welcome(markedBefore);
   if (!response.ok) {
-    $('status').textContent = 'Ferry is not answering. Reload the page to try again.';
+    setStatus('Ferry is not answering. Reload the page to try again.', 'wait');
     return;
   }
   account = await response.json();
@@ -353,7 +369,7 @@ async function findKeys(keyId) {
     const linked = code && (await keysFrom(code));
     if (linked?.id !== keyId) {
       keys = null;
-      $('status').textContent = '';
+      setStatus('');
       show('pair');
       return null;
     }
@@ -426,7 +442,7 @@ function onStopped(code) {
   $('stopped-title').textContent = title;
   $('stopped-text').textContent = text;
   $('resume').textContent = button;
-  $('status').textContent = '';
+  setStatus('');
   for (const dialog of document.querySelectorAll('dialog[open]')) dialog.close();
   show('stopped');
 }
@@ -938,7 +954,7 @@ async function onWant({ detail: request }) {
     if (!run.isReplaced) recordSpeed(request.from, key);
   } catch (error) {
     console.info('Sending stopped:', error.code);
-    if (!run.isReplaced) recordProblem(request.from, error); // or it would hide how the newer one is going
+    if (!run.isReplaced) recordProblem(run, error); // or it would hide how the newer one is going
   }
   uploads.delete(controller);
   if (!run.isReplaced) giving.delete(key);
@@ -1290,6 +1306,7 @@ async function fetchEntry(entry, signal) {
       return;
     }
     entry.mustCheck = canCheck;
+    unreached.delete(entry);
     entry.state = 'moving';
     render();
     if (!(await keepEntry(entry))) {
@@ -1340,7 +1357,7 @@ async function fetchEntry(entry, signal) {
       render();
       return stored ? handOver(named(stored, entry.item)) : save(entry); // that tells what is wrong with it
     } catch (error) {
-      recordProblem(entry.peer, error);
+      recordProblem(run, error);
       if (error.code === 'cancelled') return;
       if (error.code === 'unread') {
         entry.state = 'paused'; // it lists the file again when it can read it, and onItems continues
@@ -1370,9 +1387,13 @@ async function fetchEntry(entry, signal) {
       tries = entry.have > before ? 0 : tries + 1;
       if (tries >= (error.code === 'blocked' ? 2 : 3)) {
         entry.state = 'failed';
+        const [what, next] = problemText(error.stage, error.seen);
+        const hasHelp = error.stage === 'blocked' && isHidden(error.seen); // it stands below, and says the rest
         entry.problem =
-          PROBLEMS[error.code] ?? `Couldn't reach the other device. ${problemText(error.stage, error.seen).join(' ')}`;
-        if (error.code === 'blocked') $('trouble').open = true;
+          PROBLEMS[error.code] ??
+          `Couldn't reach the other device. ${what} ${hasHelp ? 'Use the same Wi-Fi or hotspot on both.' : next}`;
+        if (hasHelp) unreached.add(entry);
+        else if (error.code === 'blocked') $('trouble').open = true;
         return;
       }
       entry.state = 'retrying';
@@ -1481,9 +1502,9 @@ const known = new Map(); // device -> { way, transport, delay, speed, seen, at, 
 const moving = new Set(); // { key, peer, way } of each transfer that is connected right now
 /* A transfer can still be ending when the next one of the same file to the same device begins. From then on only the
    new one counts for what the page shows. */
-const runs = new Map(); // key -> the newest { key, peer, way, isChecking, isReplaced }
+const runs = new Map(); // key -> the newest { key, peer, since, way, isChecking, isReplaced }
 function startRun(key, peer) {
-  const run = { key, peer };
+  const run = { key, peer, since: Date.now() };
   const old = runs.get(key);
   if (old) {
     old.isReplaced = true;
@@ -1494,16 +1515,19 @@ function startRun(key, peer) {
 }
 const isMovingWith = (peer) => [...moving].some((run) => run.peer === peer);
 const notes = new Map(); // device -> why it could not be tested: 'reload' or 'busy'. That is no result.
-/** Keep what is new about a device. Without a `stage` it worked. */
-function record(peer, facts, stage) {
+const blocked = new Map(); // device -> { seen, since } of the last try, if no direct connection could be made
+/** Keep what is new about a device. Without a `stage` it worked. `since` is when this try began. */
+function record(peer, facts, stage, since) {
   if (ended || !hub.device(peer)) return;
   notes.delete(peer);
+  if (stage === 'blocked') blocked.set(peer, { seen: facts?.seen, since });
+  else if (!stage && !facts?.isCancelled) blocked.delete(peer);
   known.set(peer, { ...known.get(peer), isTest: false, isCancelled: false, ...facts, stage, at: Date.now() });
   renderConnections();
 }
-function recordProblem(peer, { code, stage, seen }) {
+function recordProblem({ peer, since }, { code, stage, seen }) {
   if (code === 'cancelled') record(peer, { isCancelled: true });
-  else record(peer, seen && { seen }, stage);
+  else record(peer, seen && { seen }, stage ?? 'unknown', since); // or it would count as having worked
 }
 /** While something moves: what the browser says about the connection. Each `run` has to end with stopped(run). */
 function looked(run, facts, seen) {
@@ -1511,6 +1535,7 @@ function looked(run, facts, seen) {
   if (ended || run.isReplaced || !hub.device(peer)) return;
   run.way = facts.way;
   moving.add(run);
+  blocked.delete(peer);
   known.set(peer, { ...known.get(peer), ...facts, seen });
   const node = progressNodes.get(key);
   if (node?.last) progress(key, ...node.last); // the speed has to fall when nothing comes any more
@@ -1547,6 +1572,7 @@ async function runTest(peer) {
   notes.delete(peer);
   tests.peer = peer;
   tests.controller = new AbortController();
+  const since = Date.now();
   renderConnections();
   try {
     record(peer, { ...(await testConnection({ hub, peer, signal: tests.controller.signal })), isTest: true });
@@ -1556,7 +1582,7 @@ async function runTest(peer) {
       notes.set(peer, 'busy');
       toast(`${name} has just done a test. Wait a few seconds, then try again.`);
     } else if (error.code !== 'cancelled') {
-      record(peer, { ...(error.seen && { seen: error.seen }), isTest: true }, error.stage);
+      record(peer, { ...(error.seen && { seen: error.seen }), isTest: true }, error.stage ?? 'unknown', since);
       if (!ended) toast(`The test with ${name} failed. ${problemText(error.stage, error.seen)[1]}`);
     }
   }
@@ -1572,10 +1598,11 @@ async function onTest({ detail: request }) {
     return hub.signal(peer, { t: 'no', sid, reason: 'busy' });
   const controller = new AbortController();
   answering.controller = controller;
+  const since = Date.now();
   try {
     record(peer, { ...(await answerTest({ hub, request, signal: controller.signal })), isTest: true });
   } catch (error) {
-    if (error.code !== 'cancelled') record(peer, { seen: error.seen, isTest: true }, error.stage);
+    if (error.code !== 'cancelled') record(peer, { seen: error.seen, isTest: true }, error.stage ?? 'unknown', since);
   }
   answering.controller = null;
   if (!ended) answeredAt.set(peer, Date.now());
@@ -1600,6 +1627,8 @@ function renderConnections() {
       connectionNodes.delete(id);
       known.delete(id);
       notes.delete(id);
+      blocked.delete(id);
+      for (const side of ['send', 'receive']) helpNodes.delete(`${side}:${id}`);
     }
   for (const device of others) {
     if (!connectionNodes.has(device.id)) connectionNodes.set(device.id, connectionRow(device.id));
@@ -1610,7 +1639,7 @@ function renderConnections() {
     setText(node.name, device.name);
     setText(
       node.state,
-      `Ferry is ${device.online ? 'open' : 'not open'} there${facts ? '' : '. No connection yet since this page was opened.'}`,
+      `Ferry is ${device.online ? 'open' : 'not open'} there${facts ? '' : '. Direct connection: not tried yet.'}`,
     );
     node.button.hidden = !device.online;
     setText(node.button, isTesting ? 'Testing…' : 'Test connection');
@@ -1634,9 +1663,142 @@ function renderConnections() {
     setText(node.transport, facts.transport ?? 'Not known');
     setText(node.delay, delayText(facts.delay));
     setText(node.speed, speedText(facts.speed));
-    const how = facts.isCancelled ? 'was cancelled' : facts.stage ? 'failed' : 'worked';
-    setText(node.result, isMoving ? 'Moving now' : time ? `The ${what} at ${time} ${how}` : 'None yet');
+    // Only 'blocked' says that there was no direct connection. After the others there may have been one.
+    const result = facts.isCancelled
+      ? `The ${what} at ${time} was cancelled`
+      : facts.stage && facts.stage !== 'blocked'
+        ? `The ${what} at ${time} failed`
+        : `Direct connection ${facts.stage ? 'failed' : 'worked'} at ${time}`;
+    setText(node.result, isMoving ? 'Moving now' : time ? result : 'None yet');
   }
+  renderHelp();
+}
+
+/* ---------- help when no direct connection could be made ----------
+   Browsers only show local addresses to pages that may use the microphone. We never read any sound, and never ask unless
+   someone presses the button. */
+let microphone = 'unknown'; // or 'granted', 'denied', 'prompt'
+let allowedAt = 0; // when it was allowed while this page was open
+const unreached = new WeakSet(); // arrivals that failed because of hidden addresses
+let permission = null; // the one answer we listen to
+/** Asks anew each time, as not every browser may keep an older answer up to date. The new one takes its place. */
+async function readMicrophone() {
+  let state = 'unknown';
+  try {
+    const answer = await navigator.permissions.query({ name: 'microphone' });
+    if (permission) permission.onchange = null;
+    permission = answer;
+    permission.onchange = readMicrophone;
+    state = permission.state;
+  } catch {
+    // this browser doesn't tell
+  }
+  if (state === microphone) return;
+  // It was allowed in the browser's settings, or it is over: "only this time" ends after a while.
+  if (state === 'granted' && microphone !== 'unknown') allowedAt = Date.now();
+  else if (microphone === 'granted') allowedAt = 0;
+  microphone = state;
+  if (hub && !ended) renderConnections();
+}
+async function allowLocal() {
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (error) {
+    await readMicrophone();
+    return toast(
+      error.name === 'NotFoundError'
+        ? 'The browser found no microphone on this device, so it can’t be allowed here.'
+        : 'Not allowed. You can change this in the browser settings for this site.',
+    );
+  }
+  for (const track of stream.getTracks()) track.stop();
+  await readMicrophone();
+  allowedAt = Date.now();
+  if (ended) return;
+  toast('Local connections allowed. The microphone is off again.');
+  renderConnections();
+}
+
+const helpNodes = new Map(); // `send:${device}` or `receive:${device}` -> { box, text, button, action }
+/** The same node every time, so that the focus stays in it. */
+function helpNode(side, peer) {
+  const key = `${side}:${peer}`;
+  if (!helpNodes.has(key)) {
+    const node = { text: h('p', { tabIndex: -1 }), action: null };
+    node.button = h('button', {
+      type: 'button',
+      class: 'button',
+      onclick: () => {
+        if (node.action === 'allow') return allowLocal();
+        if (side === 'send') return runTest(peer);
+        for (const entry of inbox.values())
+          if (entry.peer === peer && entry.state === 'failed' && unreached.has(entry)) tryAgain(entry);
+      },
+    });
+    node.box = h('div', { class: 'help' }, node.text, node.button);
+    helpNodes.set(key, node);
+  }
+  return helpNodes.get(key);
+}
+function renderHelp() {
+  const focused = document.activeElement;
+  const box = focused?.closest('.help');
+  const failed = new Set();
+  for (const entry of inbox.values()) if (entry.state === 'failed' && unreached.has(entry)) failed.add(entry.peer);
+  const waits = (peer) => outbox.some((item) => targetsOf(item).includes(peer) && !item.got.includes(peer));
+  const senders = hub.others.filter(({ id, online }) => online && blocked.has(id) && !failed.has(id) && waits(id));
+  for (const [side, peers] of [
+    ['receive', failed],
+    ['send', senders.map(({ id }) => id)],
+  ])
+    for (const peer of peers) {
+      const node = helpNode(side, peer);
+      const { seen, since } = blocked.get(peer) ?? {};
+      const name = nameOf(peer);
+      const isSender = side === 'send';
+      const help =
+        name && localHelp({ seen, permission: microphone, isNewlyAllowed: allowedAt > since, isSender, name });
+      node.box.hidden = !help;
+      if (!help) continue;
+      node.action = help.action;
+      setText(node.text, isSender ? `No direct connection to ${name} could be made. ${help.text}` : help.text);
+      node.button.hidden = !help.action;
+      const isTest = help.action === 'again' && isSender;
+      setText(
+        node.button,
+        isTest ? 'Test connection' : help.action === 'again' ? 'Try again' : 'Allow local connections',
+      );
+      if (help.action === 'again')
+        node.button.setAttribute('aria-label', `${isTest ? 'Test connection' : 'Try again'} with ${name}`);
+      else node.button.removeAttribute('aria-label');
+    }
+  const boxes = senders.map(({ id }) => helpNode('send', id).box);
+  if (boxes.length !== $('send-help').children.length || boxes.some((box) => box.parentNode !== $('send-help')))
+    $('send-help').replaceChildren(...boxes);
+  // What had the focus can be gone now. Then the explanation gets it, or else what the help belonged to.
+  if (box && (!isShown(focused) || document.activeElement !== focused))
+    [focused, box.firstChild, box.closest('li'), $('send-title')]
+      .find((node) => node && isShown(node))
+      ?.focus({ preventScroll: true });
+
+  const isStillHidden = [...known.values()].some(({ seen, at }) => seen?.here.hidden && at > allowedAt);
+  const isAllowed = microphone === 'granted' && !isStillHidden;
+  const isDenied = microphone === 'denied';
+  const button = $('local-access');
+  $('local-why').hidden = isAllowed;
+  $('local-state').hidden = !isAllowed && !isDenied;
+  setText(
+    $('local-state'),
+    isAllowed
+      ? 'Local connections are allowed in this browser.'
+      : isDenied
+        ? 'The microphone is blocked for Ferry. You can allow it in the browser’s settings for this site.'
+        : '',
+  );
+  button.hidden = isAllowed || isDenied;
+  if (focused === button && button.hidden) $('local-state').focus();
+  if (focused === $('local-state') && focused.hidden) button.focus();
 }
 function connectionRow(id) {
   const [name, state, problem] = [
@@ -1683,9 +1845,6 @@ $('copy-details').onclick = async () => {
 
 /* ---------- drawing ---------- */
 const progressNodes = new Map();
-const setText = (node, text) => {
-  if (node.textContent !== text) node.textContent = text;
-};
 function progress(key, have, size) {
   const node = progressNodes.get(key);
   if (!node) return;
@@ -1737,6 +1896,19 @@ function crossing(key, from, to, have, size, text) {
   return h('div', { class: 'crossing' }, h('span', {}, from), route, h('span', {}, to), pace);
 }
 let fresh = new Map();
+/** Drawing a list again makes new rows. If the focus was in it, it goes to the same button, or else to the same row, or
+    else to the heading. Not to another button: a key that is held down would press that one too. */
+function rememberFocus(list, heading) {
+  const focused = document.activeElement;
+  if (!list.contains(focused)) return () => {};
+  const id = focused.closest('li')?.dataset.entry;
+  const nameIn = (node) => node.getAttribute('aria-label') ?? node.textContent;
+  return () => {
+    const row = [...list.children].find((li) => li.dataset.entry === id);
+    const same = [...(row?.querySelectorAll('button, a') ?? [])].find((node) => nameIn(node) === nameIn(focused));
+    [focused, same, row, heading].find((node) => node && isShown(node))?.focus({ preventScroll: true });
+  };
+}
 
 function render() {
   if (!hub || $('view-app').hidden) return;
@@ -1744,13 +1916,10 @@ function render() {
   const others = hub.others;
   const here = hub.me?.name || defaults.name;
   const online = others.filter((d) => d.online);
-  $('status').textContent = !hub.online
-    ? 'Reconnecting…'
-    : online.length
-      ? `${listNames(online.map((d) => d.name))} connected`
-      : others.length
-        ? 'No other device is open'
-        : 'No other devices yet';
+  // "Online" only means that Ferry is open there. A direct connection is made for each transfer.
+  if (!hub.online) setStatus('Reconnecting…', 'wait');
+  else if (online.length) setStatus(`${listNames(online.map((d) => d.name))} online`, 'on', online.length > 1);
+  else setStatus(others.length ? 'No other device is open' : 'No other devices yet');
 
   /* targets */
   settleTarget();
@@ -1790,14 +1959,12 @@ function render() {
   $('sent').replaceChildren(
     ...outbox.map((item, i) => {
       const moving = others.filter((d) => giving.has(`${item.id}:${d.id}`));
-      const got = item.got.map(
-        (id) => (nameOf(id) || 'a removed device') + (item.checked?.includes(id) && !isText(item) ? ' (checked)' : ''),
-      );
+      const got = item.got.map(calledNow);
       const waiting = targetsOf(item).filter((id) => !item.got.includes(id) && !moving.some((m) => m.id === id));
       const text = h('span', {});
       const parts = [isText(item) ? 'Text' : formatSize(item.size)];
       if (got.length) parts.push(`delivered to ${listNames(got)}`);
-      if (waiting.length) parts.push(`waiting for ${listNames(waiting.map((id) => nameOf(id) || 'a removed device'))}`);
+      if (waiting.length) parts.push(`waiting for ${listNames(waiting.map(calledNow))}`);
       return h(
         'li',
         { class: `${isUnread(item) ? 'two' : ''}${isTogether(item, outbox[i - 1]) ? ' together' : ''}` },
@@ -1805,6 +1972,7 @@ function render() {
         isUnread(item)
           ? h('p', { class: 'detail problem' }, `${parts[0]}. It can’t be read right now. Ferry keeps trying.`)
           : h('p', { class: 'detail' }, moving.length ? text : parts.join(', ')),
+        ...sentChecks(item),
         h(
           'div',
           { class: 'buttons' },
@@ -1849,6 +2017,8 @@ function render() {
   $('download-all').onclick = () => {
     for (const entry of offered) download(entry);
   };
+  const putFocusBack = rememberFocus($('arrivals'), $('receive-title'));
+  const helped = new Set();
   $('arrivals').replaceChildren(
     ...entries.map((entry, i) => {
       const { item, state } = entry;
@@ -1862,7 +2032,9 @@ function render() {
       const plain = (label, action) =>
         h('button', { class: 'plain', onclick: action, 'aria-label': `${label} ${item.name}` }, label);
       let buttons = [],
-        route = null;
+        route = null,
+        check = null,
+        help = null;
       const facts = `${formatSize(item.size)} from ${from}`;
       if (state === 'offered') {
         text.textContent = away ? `${facts}. Open Ferry there to download.` : facts;
@@ -1890,6 +2062,11 @@ function render() {
         text.textContent = entry.problem;
         text.classList.add('problem');
         buttons = [main('Try again', () => tryAgain(entry)), plain('Cancel', () => cancel(entry))];
+        // Once for each device, at the first file.
+        if (unreached.has(entry) && !helped.has(entry.peer)) {
+          help = helpNode('receive', entry.peer).box;
+          helped.add(entry.peer);
+        }
       }
       if (state === 'saved') {
         const clear = plain('Clear', () => clearEntry(entry));
@@ -1898,26 +2075,30 @@ function render() {
           text.classList.add('problem');
           buttons = [main('Try again', () => (isText(item) ? tryNow() : save(entry))), clear];
         } else {
-          const check =
-            entry.isChecked === undefined // from before version 1.6
-              ? ''
-              : entry.isChecked
-                ? '. Identical to the original.'
-                : '. Not checked, the other device has an older Ferry.';
-          text.textContent = `${facts}, in your downloads${check}`;
+          text.textContent = `${facts}, in your downloads`;
+          if (entry.isChecked === true) check = verified(' — identical to the original');
+          else if (entry.isChecked === false) check = notVerified('. The other device has an older Ferry.');
+          // or it is from before version 1.6, and nobody knows
           buttons = [plain('Save again', () => save(entry)), clear];
         }
       }
       return h(
         'li',
-        { class: `${buttons.length > 1 ? 'two' : ''}${isNext ? ' together' : ''}` },
+        {
+          class: `${buttons.length > 1 ? 'two' : ''}${isNext ? ' together' : ''}`,
+          'data-entry': entry.id,
+          tabIndex: -1,
+        },
         h('p', { class: 'name' }, item.name),
         text,
+        check,
         h('div', { class: 'buttons' }, ...buttons),
         route,
+        help,
       );
     }),
   );
+  putFocusBack();
 
   progressNodes.clear();
   for (const [k, v] of fresh) progressNodes.set(k, v);
@@ -1926,6 +2107,31 @@ function render() {
   renderConnections();
   renderTips();
   keepAwake(pending.length > 0 || running.size > 0 || isBusy);
+}
+
+const calledNow = (id) => nameOf(id) || 'a removed device';
+/** The only words that say so. They need a comparison that went well. */
+const verified = (words) =>
+  h('p', { class: 'proof verified' }, h('span', { 'aria-hidden': 'true' }, '✓ '), `Verified${words}`);
+const notVerified = (words) => h('p', { class: 'proof' }, `Not verified${words}`);
+/** Which devices compared their copy of something we sent, and which couldn't. */
+function sentChecks(item) {
+  if (isText(item)) return [];
+  const isOne = new Set([...targetsOf(item), ...item.got]).size === 1;
+  const on = (ids) => (isOne ? '' : ` on ${listNames(ids.map(calledNow))}`);
+  const good = item.got.filter((id) => item.checked?.includes(id));
+  const others = item.got.filter((id) => !good.includes(id));
+  // A device can have been updated since then.
+  const old = others.filter((id) => hub.device(id) && (hub.device(id).protocol ?? 1) < CHECKS_FILES);
+  const rest = others.filter((id) => !old.includes(id));
+  const reason = isOne
+    ? '. The other device has an older Ferry.'
+    : `, which ${old.length > 1 ? 'have' : 'has'} an older Ferry`;
+  return [
+    good.length > 0 && verified(on(good)),
+    old.length > 0 && notVerified(on(old) + reason),
+    rest.length > 0 && notVerified(on(rest)),
+  ];
 }
 
 const isTogether = (item, other) => !!item.batch && item.batch === other?.batch;
@@ -1953,7 +2159,7 @@ function textArrival(entry, entries, isNext) {
   };
   return h(
     'li',
-    { class: `text${isNext ? ' together' : ''}`, 'data-entry': entry.id },
+    { class: `text${isNext ? ' together' : ''}`, 'data-entry': entry.id, tabIndex: -1 },
     h('p', { class: 'detail' }, `Text from ${from}${company}`),
     h(
       'p',
@@ -2004,6 +2210,7 @@ async function keepAwake(on) {
 document.addEventListener('visibilitychange', () => {
   if (document.hidden || !hub) return;
   reopenTries = 0;
+  readMicrophone();
   sweep().then(render);
 });
 addEventListener('beforeunload', (event) => {
@@ -2247,16 +2454,8 @@ async function syncPush() {
 $('push-toggle').onclick = () =>
   hub.me?.push ? turnPushOff().then(() => toast('Notifications are off')) : turnPushOn();
 
-/* Browsers only reveal local addresses to pages that may use the microphone. We never read any sound. */
-$('local-access').onclick = async () => {
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    for (const track of stream.getTracks()) track.stop();
-    toast('Local connections allowed. Do the same on the other device, then try again.');
-  } catch {
-    toast('Not allowed. You can change this in the browser settings for this site.');
-  }
-};
+$('local-access').onclick = allowLocal;
+readMicrophone();
 
 /* ---------- choosing, dropping and pasting files ---------- */
 const canSend = () => hub && !$('view-app').hidden;

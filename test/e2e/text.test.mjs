@@ -30,7 +30,7 @@ before(async () => {
   await phone.page.goto(`${base}/#pair=${code}`);
   await signIn(phone.page);
   await ready(phone.page);
-  await laptop.page.locator('#status', { hasText: 'connected' }).waitFor();
+  await laptop.page.locator('#status', { hasText: 'online' }).waitFor();
 });
 after(async () => {
   await browsers?.stop(passed < 22);
@@ -939,7 +939,7 @@ test('texts belong to one account, like files', async () => {
   server.outside.github = OWNER;
   await signIn(page);
   await textWith(page, 'for the owner').waitFor();
-  await laptop.page.locator('#status', { hasText: 'connected' }).waitFor();
+  await laptop.page.locator('#status', { hasText: 'online' }).waitFor();
   await tidy();
   passed++;
 });

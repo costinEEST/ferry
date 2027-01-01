@@ -49,7 +49,7 @@ before(async () => {
   await old.page.waitForURL(`${server.base}/`);
   await old.page.goto(server.base);
   await old.page.getByRole('heading', { name: 'Ready to download' }).waitFor(); // only in the old version
-  await current.page.locator('#status', { hasText: 'connected' }).waitFor();
+  await current.page.locator('#status', { hasText: 'online' }).waitFor();
 });
 after(async () => {
   await browsers?.stop(passed < 3);
@@ -77,9 +77,11 @@ test('version 1.2.0 gets texts and captions as files, and what it sends arrives 
     { name: 'Text.txt', mimeType: 'text/plain', buffer: Buffer.from('only a file') },
   ]);
   assert.equal(await download(current.page, 'a.txt'), 'from the old page');
-  const note = 'in your downloads. Not checked, the other device has an older Ferry.';
-  await current.page.locator('#arrivals .detail', { hasText: note }).waitFor();
-  assert.equal(await current.page.getByText('(checked)').count(), 0, 'what the old page got was not compared either');
+  const note = 'Not verified. The other device has an older Ferry.';
+  await current.page.locator('#arrivals .detail', { hasText: 'in your downloads' }).waitFor();
+  assert.deepEqual(await current.page.locator('#arrivals .proof').allTextContents(), [note]);
+  assert.deepEqual(await current.page.locator('#sent .proof').allTextContents(), [note], 'the photo, not the text');
+  assert.equal(await current.page.locator('.verified').count(), 0, 'nothing was compared');
   assert.equal(await current.page.locator('#arrivals li.text').count(), 0, 'a name does not make it a text');
   await old.page.locator('#sent .detail', { hasText: 'delivered to' }).waitFor();
   assert.deepEqual(browsers.problems, []);
